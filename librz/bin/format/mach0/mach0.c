@@ -121,16 +121,6 @@ RZ_API ut64 MACH0_(paddr_to_vaddr)(const struct MACH0_(obj_t) * bin, ut64 offset
 	return 0;
 }
 
-static ut64 pa2va(RzBinFile *bf, ut64 offset) {
-	rz_return_val_if_fail(bf && bf->rbin, offset);
-	RzIO *io = bf->rbin->iob.io;
-	if (!io || !io->va) {
-		return offset;
-	}
-	struct MACH0_(obj_t) *bin = bf->o->bin_obj;
-	return bin ? MACH0_(paddr_to_vaddr)(bin, offset) : offset;
-}
-
 /**
  * \brief Reads a NUL terminated string at the given offset
  *
@@ -2434,6 +2424,7 @@ static bool init(struct MACH0_(obj_t) * mo, RzBuffer *buf) {
 	// the chained pointers and the relocations depend on the base address
 	MACH0_(parse_chained_fixups_pointers)(mo, buf);
 	MACH0_(parse_relocs)(mo, buf);
+	MACH0_(parse_patches)(mo);
 	return true;
 }
 
@@ -2484,18 +2475,18 @@ void *MACH0_(mach0_free)(struct MACH0_(obj_t) * mo) {
 	rz_pvector_free(mo->patchable_relocs);
 	rz_skiplist_free(mo->relocs);
 	rz_hash_free(mo->hash);
-	rz_buf_free(mo->buf_patched);
+	rz_vector_fini(&mo->patches);
 	rz_pvector_free(mo->sections_cache);
 	sdb_free(mo->kv);
 	free(mo);
 	return NULL;
 }
 
-void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, RzBinFile *bf) {
-	rz_return_if_fail(options && bf && bf->rbin);
+void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, bool verbose) {
+	rz_return_if_fail(options);
 	options->header_at = 0;
 	options->symbols_off = 0;
-	options->verbose = bf->rbin->verbose;
+	options->verbose = verbose;
 	options->patch_relocs = true;
 }
 
@@ -2518,6 +2509,7 @@ struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * op
 		rz_vector_init(&bin->load_commands, sizeof(struct mach0_load_command_t), load_command_fini, NULL);
 		rz_vector_init(&bin->exports, sizeof(struct mach0_export_t), export_fini, NULL);
 		rz_vector_init(&bin->chained_fixups.fixups, sizeof(struct mach0_chained_fixup_t), NULL, NULL);
+		rz_vector_init(&bin->patches, sizeof(struct mach0_patch_t), NULL, NULL);
 		if (options) {
 			bin->options = *options;
 		}
@@ -2560,59 +2552,19 @@ static bool __isDataSection(RzBinSection *sect) {
 	return false;
 }
 
-RzPVector /*<RzBinVirtualFile *>*/ *MACH0_(get_virtual_files)(RzBinFile *bf) {
-	rz_return_val_if_fail(bf, NULL);
-	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_virtual_file_free);
-	if (!ret) {
-		return NULL;
-	}
-
-	struct MACH0_(obj_t) *obj = bf->o->bin_obj;
-
-	// clang-format off
-	// relocs
-	MACH0_(patch_relocs)(bf, obj);
-	// clang-format: on
-	// virtual file for reloc targets (where the relocs will point into)
-	ut64 rtmsz = MACH0_(reloc_targets_vfile_size)(obj);
-	if (rtmsz) {
-		RzBuffer *buf = rz_buf_new_empty(rtmsz);
-		if (!buf) {
-			return ret;
-		}
-		RzBinVirtualFile *vf = RZ_NEW0(RzBinVirtualFile);
-		if (!vf) {
-			rz_buf_free(buf);
-			return ret;
-		}
-		vf->buf = buf;
-		vf->buf_owned = true;
-		vf->name = rz_str_dup(MACH0_VFILE_NAME_RELOC_TARGETS);
-		rz_pvector_push(ret, vf);
-	}
-	// virtual file mirroring the raw file, but with relocs patched
-	if (obj->buf_patched) {
-		RzBinVirtualFile *vf = RZ_NEW0(RzBinVirtualFile);
-		if (!vf) {
-			return ret;
-		}
-		vf->buf = obj->buf_patched;
-		vf->buf_owned = false;
-		vf->name = rz_str_dup(MACH0_VFILE_NAME_PATCHED);
-		rz_pvector_push(ret, vf);
-	}
-	return ret;
-}
-
-RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps_unpatched)(RzBinFile *bf) {
-	rz_return_val_if_fail(bf, NULL);
-	struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+/**
+ * \brief Returns the maps of the binary without the patched relocs
+ * \param bin Mach-O object
+ * \param boffset offset of the Mach-O within the file (relevant for fat binaries)
+ */
+RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps_unpatched)(const struct MACH0_(obj_t) * bin, ut64 boffset) {
+	rz_return_val_if_fail(bin, NULL);
 	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_map_free);
 	if (!ret) {
 		return NULL;
 	}
 	for (size_t i = 0; i < bin->nsegs; i++) {
-		struct MACH0_(segment_command) *seg = &bin->segs[i];
+		const struct MACH0_(segment_command) *seg = &bin->segs[i];
 		if (!seg->initprot) {
 			continue;
 		}
@@ -2628,29 +2580,71 @@ RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps_unpatched)(RzBinFile *bf) {
 		map->perm = prot2perm(seg->initprot);
 		// boffset is relevant for fatmach0 where the mach0 is located boffset into the whole file
 		// the rebasing vfile above however is based at the mach0 already
-		map->paddr = seg->fileoff + bf->o->boffset;
+		map->paddr = seg->fileoff + boffset;
 		rz_pvector_push(ret, map);
 	}
 	return ret;
 }
 
-RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps)(RzBinFile *bf) {
-	RzPVector *ret = MACH0_(get_maps_unpatched)(bf);
+/**
+ * \brief Whether any of the patches computed at parse time writes in the range [from, to]
+ */
+static bool is_patched_in(const struct MACH0_(obj_t) * bin, ut64 from, ut64 to) {
+	const struct mach0_patch_t *patch;
+	rz_vector_foreach (&bin->patches, patch) {
+		if (!patch->size) {
+			continue;
+		}
+		ut64 end = patch->paddr + patch->size - 1;
+		if (patch->paddr <= to && end >= from) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * \brief Returns the maps of the binary, using the patched virtual file where the relocs are patched
+ * \param bin Mach-O object
+ * \param boffset offset of the Mach-O within the file (relevant for fat binaries)
+ */
+RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps)(const struct MACH0_(obj_t) * bin, ut64 boffset) {
+	rz_return_val_if_fail(bin, NULL);
+	RzPVector *ret = MACH0_(get_maps_unpatched)(bin, boffset);
 	if (!ret) {
 		return NULL;
 	}
-	struct MACH0_(obj_t) *obj = bf->o->bin_obj;
-	// clang-format off
-	MACH0_(patch_relocs)(bf, obj);
-	// clang-format on
-	rz_bin_relocs_patch_maps(ret, obj->buf_patched, bf->o->boffset,
-		MACH0_(reloc_targets_map_base)(bf, obj), MACH0_(reloc_targets_vfile_size)(obj),
+	if (MACH0_(needs_patched_vfile)(bin)) {
+		// use the patched vfile for everything from the file which is patched
+		void **it;
+		rz_pvector_foreach (ret, it) {
+			RzBinMap *map = *it;
+			if (map->vfile_name) {
+				continue;
+			}
+			ut64 buf_addr = map->paddr - boffset;
+			if (!map->psize || !is_patched_in(bin, buf_addr, buf_addr + map->psize - 1)) {
+				// avoid using the patched file if there is nothing different in this range
+				continue;
+			}
+			map->vfile_name = rz_str_dup(MACH0_VFILE_NAME_PATCHED);
+			map->paddr = buf_addr;
+		}
+	}
+	// adds the map for the reloc targets
+	rz_bin_relocs_patch_maps(ret, NULL, boffset,
+		MACH0_(reloc_targets_map_base)(bin), MACH0_(reloc_targets_vfile_size)(bin),
 		MACH0_VFILE_NAME_PATCHED, MACH0_VFILE_NAME_RELOC_TARGETS);
 	return ret;
 }
 
-RzPVector /*<RzBinSection *>*/ *MACH0_(get_segments)(RzBinFile *bf) {
-	struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+/**
+ * \brief Returns the segments and the sections of the binary
+ * \param bin Mach-O object
+ * \param boffset offset of the Mach-O within the file (relevant for fat binaries)
+ */
+RzPVector /*<RzBinSection *>*/ *MACH0_(get_segments)(struct MACH0_(obj_t) * bin, ut64 boffset) {
+	rz_return_val_if_fail(bin, NULL);
 	if (bin->sections_cache) {
 		return rz_pvector_clone(bin->sections_cache);
 	}
@@ -2672,7 +2666,7 @@ RzPVector /*<RzBinSection *>*/ *MACH0_(get_segments)(RzBinFile *bf) {
 			s->vsize = seg->vmsize;
 			s->size = seg->vmsize;
 			s->paddr = seg->fileoff;
-			s->paddr += bf->o->boffset;
+			s->paddr += boffset;
 			// TODO s->flags = seg->flags;
 			s->name = rz_str_ndup(seg->segname, 16);
 			s->is_segment = true;
@@ -3315,13 +3309,6 @@ int MACH0_(get_bits_from_hdr)(const struct MACH0_(mach_header) * hdr) {
 	return 32;
 }
 
-bool MACH0_(is_big_endian)(RZ_NONNULL RzBuffer *buf) {
-	rz_return_val_if_fail(buf, false);
-	bool big_endian;
-	free(MACH0_(get_hdr)(buf, &big_endian));
-	return big_endian;
-}
-
 const char *MACH0_(get_intrp)(const struct MACH0_(obj_t) * bin) {
 	return bin ? bin->intrp : NULL;
 }
@@ -3715,10 +3702,8 @@ static bool mach_structure_add_load_command(RzStructuredData *lc_info, const str
 	return true;
 }
 
-RzStructuredData *MACH0_(mach_structure)(RzBinFile *bf) {
-	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
-
-	const struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+RzStructuredData *MACH0_(mach_structure)(const struct MACH0_(obj_t) * bin) {
+	rz_return_val_if_fail(bin, NULL);
 	const struct MACH0_(mach_header) *mh = &bin->hdr;
 
 	RzStructuredData *info = rz_structured_data_new_map();
@@ -3793,15 +3778,18 @@ fail:
 	return NULL;
 }
 
-RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(RzBinFile *bf) {
-	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
-	const struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+/**
+ * \brief Returns the fields of the Mach-O header and load commands
+ * \param bin Mach-O object
+ * \param base address of the Mach-O header (physical or virtual)
+ */
+RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(const struct MACH0_(obj_t) * bin, ut64 base) {
+	rz_return_val_if_fail(bin, NULL);
 	const ut64 length = bin->size;
 	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_field_free);
 	if (!ret) {
 		return NULL;
 	}
-	const ut64 base = pa2va(bf, 0);
 	char tmpbuf[128];
 
 	rz_pvector_push(ret, rz_bin_field_new(base, base, 1, "header", "mach0_header", "mach0_header", true));

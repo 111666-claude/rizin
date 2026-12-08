@@ -148,6 +148,15 @@ struct mach0_chained_fixup_t {
 };
 
 /**
+ * \brief Write to apply on the file to patch a relocation or a chained fixup
+ */
+struct mach0_patch_t {
+	ut64 paddr; ///< physical address (relative to the mach0) where to write
+	ut32 size; ///< bytes to write
+	ut64 value; ///< little endian value to write
+};
+
+/**
  * \brief Tool entry of a LC_BUILD_VERSION load command
  */
 struct mach0_build_tool_t {
@@ -282,7 +291,7 @@ struct MACH0_(obj_t) {
 	int uuidn;
 	int func_size;
 	void *user;
-	ut64 (*va2pa)(ut64 p, ut32 *offset, ut32 *left, RzBinFile *bf);
+	ut64 (*va2pa)(ut64 p, ut32 *offset, ut32 *left, void *user); ///< optional address translation, called with `user` as last argument
 	struct symbol_t *symbols; ///< lazily converted from symtab and exports, use only MACH0_(get_symbols)()
 	ut64 main_addr;
 
@@ -295,27 +304,25 @@ struct MACH0_(obj_t) {
 
 	RzPVector /*<RzBinSection *>*/ *sections_cache;
 	RzSkipList /* struct reloc_t * */ *relocs; ///< parsed relocations, NULL on error
-	bool reloc_targets_map_base_calculated;
-	bool relocs_patched;
-	RzBuffer *buf_patched; ///< overlay over the original file with relocs patched
-	ut64 reloc_targets_map_base;
+	ut64 reloc_targets_map_base; ///< base vaddr where to map the artificial reloc target vfile
 	RzPVector /*<struct reloc_t *>*/ *patchable_relocs; ///< weak pointers to relocs in `relocs` which should be patched
+	RzVector /*<struct mach0_patch_t>*/ patches; ///< all the writes needed to patch relocs and chained fixups
+	bool has_patched_vfile; ///< whether the file needs a patched virtual file (even if empty)
 	RzHash *hash;
 };
 
 #define MACH0_VFILE_NAME_RELOC_TARGETS "reloc-targets"
 #define MACH0_VFILE_NAME_PATCHED       "patched"
 
-void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, RzBinFile *bf);
+void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, bool verbose);
 struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * options);
 void *MACH0_(mach0_free)(struct MACH0_(obj_t) * bin);
 struct section_t *MACH0_(get_sections)(const struct MACH0_(obj_t) * bin);
 char *MACH0_(section_type_to_string)(ut64 type);
 RzList /*<char *>*/ *MACH0_(section_flag_to_rzlist)(ut64 flag);
-RzPVector /*<RzBinVirtualFile *>*/ *MACH0_(get_virtual_files)(RzBinFile *bf);
-RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps_unpatched)(RzBinFile *bf);
-RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps)(RzBinFile *bf);
-RzPVector /*<RzBinSection *>*/ *MACH0_(get_segments)(RzBinFile *bf);
+RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps_unpatched)(const struct MACH0_(obj_t) * bin, ut64 boffset);
+RzPVector /*<RzBinMap *>*/ *MACH0_(get_maps)(const struct MACH0_(obj_t) * bin, ut64 boffset);
+RzPVector /*<RzBinSection *>*/ *MACH0_(get_segments)(struct MACH0_(obj_t) * bin, ut64 boffset);
 const struct symbol_t *MACH0_(get_symbols)(struct MACH0_(obj_t) * bin);
 void MACH0_(pull_symbols)(struct MACH0_(obj_t) * mo, RzBinSymbolCallback cb, void *user);
 void MACH0_(imports_foreach)(struct MACH0_(obj_t) * bin, mach0_import_foreach_cb cb, void *user);
@@ -326,7 +333,6 @@ struct lib_t *MACH0_(get_libs)(const struct MACH0_(obj_t) * bin);
 ut64 MACH0_(get_baddr)(const struct MACH0_(obj_t) * bin);
 char *MACH0_(get_class)(const struct MACH0_(obj_t) * bin);
 int MACH0_(get_bits)(const struct MACH0_(obj_t) * bin);
-bool MACH0_(is_big_endian)(RZ_NONNULL RzBuffer *buf);
 bool MACH0_(is_pie)(const struct MACH0_(obj_t) * bin);
 bool MACH0_(has_nx)(const struct MACH0_(obj_t) * bin);
 bool MACH0_(has_ptr_auth)(const struct MACH0_(obj_t) * bin);
@@ -342,8 +348,8 @@ ut64 MACH0_(get_main)(struct MACH0_(obj_t) * bin);
 const char *MACH0_(get_cputype_from_hdr)(const struct MACH0_(mach_header) * hdr);
 int MACH0_(get_bits_from_hdr)(const struct MACH0_(mach_header) * hdr);
 struct MACH0_(mach_header) * MACH0_(get_hdr)(RzBuffer *buf, RZ_NULLABLE RZ_OUT bool *is_big_endian);
-RzStructuredData *MACH0_(mach_structure)(RzBinFile *bf);
-RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(RzBinFile *bf);
+RzStructuredData *MACH0_(mach_structure)(const struct MACH0_(obj_t) * bin);
+RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(const struct MACH0_(obj_t) * bin, ut64 base);
 RZ_API RZ_OWN char *MACH0_(get_name)(const struct MACH0_(obj_t) * mo, ut32 stridx, bool filter);
 RZ_API ut64 MACH0_(paddr_to_vaddr)(const struct MACH0_(obj_t) * bin, ut64 offset);
 RZ_API ut64 MACH0_(vaddr_to_paddr)(const struct MACH0_(obj_t) * bin, ut64 addr);
@@ -352,6 +358,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
 RZ_IPI void MACH0_(parse_chained_fixups_pointers)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
 RZ_IPI void MACH0_(parse_relocs)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
+RZ_IPI void MACH0_(parse_patches)(struct MACH0_(obj_t) * bin);
 RZ_API bool MACH0_(has_chained_fixups)(struct MACH0_(obj_t) * obj);
 RZ_API bool MACH0_(segment_has_chained_fixups)(struct MACH0_(obj_t) * obj, size_t seg_index);
 RZ_API void MACH0_(patch_chained_fixups)(struct MACH0_(obj_t) * obj, RZ_NONNULL RZ_OUT RzBuffer *out_buf);
@@ -361,11 +368,12 @@ RZ_API bool MACH0_(get_chained_import)(struct MACH0_(obj_t) * obj, ut32 ordinal,
 RZ_API RZ_OWN char *MACH0_(chained_import_read_symbol_name)(struct MACH0_(obj_t) * obj, struct MACH0_(chained_import_t) * imp);
 RZ_API RZ_OWN char *MACH0_(read_chained_symbol)(struct MACH0_(obj_t) * obj, ut32 name_offset);
 
-RZ_API bool MACH0_(needs_reloc_patching)(struct MACH0_(obj_t) * obj);
-RZ_API ut64 MACH0_(reloc_target_size)(struct MACH0_(obj_t) * obj);
-RZ_API ut64 MACH0_(reloc_targets_vfile_size)(struct MACH0_(obj_t) * obj);
-RZ_API ut64 MACH0_(reloc_targets_map_base)(RzBinFile *bf, struct MACH0_(obj_t) * obj);
-RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj);
+RZ_API bool MACH0_(needs_reloc_patching)(const struct MACH0_(obj_t) * obj);
+RZ_API ut64 MACH0_(reloc_target_size)(const struct MACH0_(obj_t) * obj);
+RZ_API ut64 MACH0_(reloc_targets_vfile_size)(const struct MACH0_(obj_t) * obj);
+RZ_API ut64 MACH0_(reloc_targets_map_base)(const struct MACH0_(obj_t) * obj);
+RZ_API bool MACH0_(needs_patched_vfile)(const struct MACH0_(obj_t) * obj);
+RZ_API void MACH0_(apply_patches)(const struct MACH0_(obj_t) * obj, RZ_NONNULL RZ_OUT RzBuffer *out_buf);
 
 typedef void (*BindOpcodesThreadedTableSizeCb)(ut64 table_size, void *user);
 typedef void (*BindOpcodesBindCb)(ut64 paddr, ut64 vaddr, st64 addend, ut8 rel_type, int lib_ord, int sym_ord, const char *sym_name, void *user);

@@ -13,11 +13,8 @@
 
 #define RZ_DYLDCACHE_VFILE_NAME_REBASED "rebased"
 
-static ut64 bin_obj_va2pa(ut64 p, ut32 *offset, ut32 *left, RzBinFile *bf) {
-	if (!bf || !bf->o || !bf->o->bin_obj) {
-		return 0;
-	}
-	RzDyldCache *cache = (RzDyldCache *)((struct MACH0_(obj_t) *)bf->o->bin_obj)->user;
+static ut64 bin_obj_va2pa(ut64 p, ut32 *offset, ut32 *left, void *user) {
+	RzDyldCache *cache = (RzDyldCache *)user;
 	if (!cache) {
 		return 0;
 	}
@@ -41,7 +38,7 @@ static struct MACH0_(obj_t) * bin_to_mach0(RzBinFile *bf, RzDyldBinImage *bin) {
 
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf);
+	(&opts, bf->rbin->verbose);
 	opts.header_at = bin->header_at - bin->hdr_offset;
 	opts.symbols_off = bin->symbols_off;
 

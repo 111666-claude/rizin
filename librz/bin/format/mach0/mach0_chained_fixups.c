@@ -650,7 +650,7 @@ RZ_API bool MACH0_(segment_has_chained_fixups)(struct MACH0_(obj_t) * obj, size_
 static void fixups_patch_cb(struct mach0_chained_fixup_t *fixup, void *user) {
 	RzBuffer *out_buf = user;
 	if (fixup->is_bind) {
-		// patching bind relocs is handled in MACH0_(patch_relocs)() before already
+		// bind fixups are patched as relocations (see MACH0_(apply_patches)())
 		return;
 	}
 	switch (fixup->size) {

@@ -134,7 +134,7 @@ static bool load_buffer(RzBinFile *bf, RzBinObject *o, RzBuffer *buf, Sdb *sdb) 
 	RzBuffer *fbuf = rz_buf_ref(buf);
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf);
+	(&opts, bf->rbin->verbose);
 	struct MACH0_(obj_t) *main_mach0 = MACH0_(new_buf)(fbuf, &opts);
 	if (!main_mach0) {
 		return false;

@@ -44,7 +44,7 @@ static bool mach0_load_buffer(RzBinFile *bf, RzBinObject *obj, RzBuffer *buf, Sd
 	rz_return_val_if_fail(bf && obj && buf, false);
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf);
+	(&opts, bf->rbin->verbose);
 	struct MACH0_(obj_t) *res = MACH0_(new_buf)(buf, &opts);
 	if (res) {
 		sdb_ns_set(sdb, "info", res->kv);
@@ -66,15 +66,75 @@ static ut64 mach0_baddr(RzBinFile *bf) {
 }
 
 static RzPVector /*<RzBinVirtualFile *>*/ *mach0_virtual_files(RzBinFile *bf) {
-	return MACH0_(get_virtual_files)(bf);
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
+	struct MACH0_(obj_t) *obj = bf->o->bin_obj;
+	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_virtual_file_free);
+	if (!ret) {
+		return NULL;
+	}
+
+	// virtual file for reloc targets (where the relocs will point into)
+	ut64 rtmsz = MACH0_(reloc_targets_vfile_size)(obj);
+	if (rtmsz) {
+		RzBuffer *buf = rz_buf_new_empty(rtmsz);
+		if (!buf) {
+			return ret;
+		}
+		RzBinVirtualFile *vf = RZ_NEW0(RzBinVirtualFile);
+		if (!vf) {
+			rz_buf_free(buf);
+			return ret;
+		}
+		vf->buf = buf;
+		vf->buf_owned = true;
+		vf->name = rz_str_dup(MACH0_VFILE_NAME_RELOC_TARGETS);
+		rz_pvector_push(ret, vf);
+	}
+
+	// virtual file mirroring the raw file, but with relocs patched
+	if (MACH0_(needs_patched_vfile)(obj)) {
+		RzBuffer *out_buf = rz_buf_new_sparse_overlay(bf->buf, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
+		if (!out_buf) {
+			return ret;
+		}
+		MACH0_(apply_patches)(obj, out_buf);
+		// from now on, all writes should propagate through to the actual file
+		rz_buf_sparse_set_write_mode(out_buf, RZ_BUF_SPARSE_WRITE_MODE_THROUGH);
+		RzBinVirtualFile *vf = RZ_NEW0(RzBinVirtualFile);
+		if (!vf) {
+			rz_buf_free(out_buf);
+			return ret;
+		}
+		vf->buf = out_buf;
+		vf->buf_owned = true;
+		vf->name = rz_str_dup(MACH0_VFILE_NAME_PATCHED);
+		rz_pvector_push(ret, vf);
+	}
+	return ret;
 }
 
 static RzPVector /*<RzBinMap *>*/ *mach0_maps(RzBinFile *bf) {
-	return MACH0_(get_maps)(bf);
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
+	return MACH0_(get_maps)(bf->o->bin_obj, bf->o->boffset);
 }
 
 static RzPVector /*<RzBinSection *>*/ *mach0_sections(RzBinFile *bf) {
-	return MACH0_(get_segments)(bf);
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
+	return MACH0_(get_segments)(bf->o->bin_obj, bf->o->boffset);
+}
+
+static RzStructuredData *mach0_structure(RzBinFile *bf) {
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
+	return MACH0_(mach_structure)(bf->o->bin_obj);
+}
+
+static RzPVector /*<RzBinField *>*/ *mach0_fields(RzBinFile *bf) {
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj && bf->rbin, NULL);
+	struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+	RzIO *io = bf->rbin->iob.io;
+	// the fields are reported at the virtual address of the header when io.va is enabled
+	ut64 base = io && io->va ? MACH0_(paddr_to_vaddr)(bin, 0) : 0;
+	return MACH0_(mach_fields)(bin, base);
 }
 
 static RzBinAddr *newEntry(ut64 hpaddr, ut64 paddr, int type, int bits) {
@@ -478,7 +538,7 @@ static RzBinInfo *mach0_info(RzBinFile *bf) {
 	ret->cpu = MACH0_(get_cpusubtype)(bin);
 	ret->machine = MACH0_(get_cpusubtype)(bin);
 	ret->type = MACH0_(get_filetype)(bin);
-	ret->big_endian = MACH0_(is_big_endian)(bf->buf);
+	ret->big_endian = bin->big_endian;
 	ret->bits = MACH0_(get_bits)(bin);
 	ret->has_va = true;
 	ret->has_pie = MACH0_(is_pie)(bin);

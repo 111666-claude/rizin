@@ -548,41 +548,36 @@ RZ_BORROW RzSkipList /* struct reloc_t * */ *MACH0_(get_relocs)(struct MACH0_(ob
 	return bin->relocs;
 }
 
-static RzPVector /*<struct reloc_t *>*/ *get_patchable_relocs(struct MACH0_(obj_t) * obj) {
-	if (!obj->options.patch_relocs) {
+/**
+ * \brief Collects the relocations which should be patched (only the external ones)
+ */
+static RzPVector /*<struct reloc_t *>*/ *parse_patchable_relocs(struct MACH0_(obj_t) * obj) {
+	if (!obj->options.patch_relocs || !obj->relocs) {
 		return NULL;
 	}
-	if (obj->patchable_relocs) {
-		return obj->patchable_relocs;
-	}
-	RzSkipList *relocs = MACH0_(get_relocs)(obj);
-	if (!relocs) {
-		return NULL;
-	}
-	obj->patchable_relocs = rz_pvector_new(NULL);
-	if (!obj->patchable_relocs) {
+	RzPVector *patchable_relocs = rz_pvector_new(NULL);
+	if (!patchable_relocs) {
 		return NULL;
 	}
 	RzSkipListNode *it;
 	struct reloc_t *reloc;
-	rz_skiplist_foreach (relocs, it, reloc) {
+	rz_skiplist_foreach (obj->relocs, it, reloc) {
 		if (!reloc->external) {
 			// right now, we only care about patching external relocs
 			// others might be interesting too in the future though, for example in object files.
 			continue;
 		}
-		rz_pvector_push(obj->patchable_relocs, reloc);
+		rz_pvector_push(patchable_relocs, reloc);
 	}
-	return obj->patchable_relocs;
+	return patchable_relocs;
 }
 
-RZ_API bool MACH0_(needs_reloc_patching)(struct MACH0_(obj_t) * obj) {
+RZ_API bool MACH0_(needs_reloc_patching)(const struct MACH0_(obj_t) * obj) {
 	rz_return_val_if_fail(obj, false);
-	RzPVector *patchable_relocs = get_patchable_relocs(obj);
-	return patchable_relocs && rz_pvector_len(patchable_relocs);
+	return obj->patchable_relocs && rz_pvector_len(obj->patchable_relocs);
 }
 
-RZ_API ut64 MACH0_(reloc_target_size)(struct MACH0_(obj_t) * obj) {
+RZ_API ut64 MACH0_(reloc_target_size)(const struct MACH0_(obj_t) * obj) {
 	int bits = MACH0_(get_bits_from_hdr)(&obj->hdr);
 	if (bits) {
 		return 8;
@@ -591,27 +586,23 @@ RZ_API ut64 MACH0_(reloc_target_size)(struct MACH0_(obj_t) * obj) {
 }
 
 /// size of the artificial reloc target vfile
-RZ_API ut64 MACH0_(reloc_targets_vfile_size)(struct MACH0_(obj_t) * obj) {
-	RzPVector *patchable_relocs = get_patchable_relocs(obj);
-	if (!patchable_relocs) {
+RZ_API ut64 MACH0_(reloc_targets_vfile_size)(const struct MACH0_(obj_t) * obj) {
+	if (!obj->patchable_relocs) {
 		return 0;
 	}
-	return rz_pvector_len(patchable_relocs) * MACH0_(reloc_target_size)(obj);
+	return rz_pvector_len(obj->patchable_relocs) * MACH0_(reloc_target_size)(obj);
 }
 
 /// base vaddr where to map the artificial reloc target vfile
-RZ_API ut64 MACH0_(reloc_targets_map_base)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
-	if (obj->reloc_targets_map_base_calculated) {
-		return obj->reloc_targets_map_base;
-	}
-	RzPVector *maps = MACH0_(get_maps_unpatched)(bf);
-	obj->reloc_targets_map_base = rz_bin_relocs_patch_find_targets_map_base(maps, MACH0_(reloc_target_size)(obj));
-	rz_pvector_free(maps);
-	obj->reloc_targets_map_base_calculated = true;
+RZ_API ut64 MACH0_(reloc_targets_map_base)(const struct MACH0_(obj_t) * obj) {
 	return obj->reloc_targets_map_base;
 }
 
-static bool _patch_reloc(struct MACH0_(obj_t) * bin, RzBuffer *out_buf, struct reloc_t *reloc, ut64 symbol_at) {
+/**
+ * \brief Computes the value to patch at the relocation address
+ * \return false when the relocation cannot be patched
+ */
+static bool reloc_patch_value(const struct MACH0_(obj_t) * bin, const struct reloc_t *reloc, ut64 symbol_at, ut64 *value) {
 	ut64 pc = reloc->addr;
 	ut64 ins_len = 0;
 
@@ -644,37 +635,50 @@ static bool _patch_reloc(struct MACH0_(obj_t) * bin, RzBuffer *out_buf, struct r
 		}
 	}
 
-	ut64 val = symbol_at;
+	*value = symbol_at;
 	if (reloc->pc_relative) {
-		val = symbol_at - pc - ins_len;
+		*value = symbol_at - pc - ins_len;
 	}
-
-	ut8 buf[8];
-	rz_write_ble(buf, val, false, reloc->size * 8);
-	rz_buf_write_at(out_buf, reloc->offset, buf, RZ_MIN(sizeof(buf), reloc->size));
 	return true;
 }
 
-/**
- * \brief Patching of external relocs in a sparse overlay buffer
- *
- * This patches both classic Mach-O relocs and modern dyld chained pointers
- */
-RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
-	rz_return_if_fail(bf && bf->buf && obj);
-	if (obj->relocs_patched) {
+static void add_patch(struct MACH0_(obj_t) * obj, ut64 paddr, ut32 size, ut64 value) {
+	struct mach0_patch_t patch = {
+		.paddr = paddr,
+		.size = size,
+		.value = value,
+	};
+	rz_vector_push(&obj->patches, &patch);
+}
+
+static void chained_fixup_patch_cb(struct mach0_chained_fixup_t *fixup, void *user) {
+	if (fixup->is_bind) {
+		// bind fixups are patched as relocations
 		return;
 	}
+	add_patch(user, fixup->paddr, fixup->size, fixup->result);
+}
+
+/**
+ * \brief Computes the writes needed to patch the external relocs and the chained pointers
+ *
+ * This patches both classic Mach-O relocs and modern dyld chained pointers;
+ * the patches are stored in obj->patches and applied by MACH0_(apply_patches)().
+ */
+RZ_IPI void MACH0_(parse_patches)(struct MACH0_(obj_t) * obj) {
+	rz_return_if_fail(obj);
+	obj->patchable_relocs = parse_patchable_relocs(obj);
+
+	RzPVector *maps = MACH0_(get_maps_unpatched)(obj, 0);
+	obj->reloc_targets_map_base = rz_bin_relocs_patch_find_targets_map_base(maps, MACH0_(reloc_target_size)(obj));
+	rz_pvector_free(maps);
+
 	bool needs_reloc_patch = MACH0_(needs_reloc_patching)(obj);
 	bool needs_chained_patch = MACH0_(has_chained_fixups)(obj);
-	if (obj->relocs_patched || (!needs_reloc_patch && !needs_chained_patch)) {
+	if (!needs_reloc_patch && !needs_chained_patch) {
 		return;
 	}
-	obj->relocs_patched = true; // run this function just once (lazy relocs patching)
-	obj->buf_patched = rz_buf_new_sparse_overlay(bf->buf, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
-	if (!obj->buf_patched) {
-		return;
-	}
+	obj->has_patched_vfile = true;
 
 	if (needs_reloc_patch) {
 		ut64 cdsz = MACH0_(reloc_target_size)(obj);
@@ -682,27 +686,49 @@ RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
 		if (!size) {
 			return;
 		}
-		RzBinRelocTargetBuilder *targets = rz_bin_reloc_target_builder_new(cdsz, MACH0_(reloc_targets_map_base)(bf, obj));
+		RzBinRelocTargetBuilder *targets = rz_bin_reloc_target_builder_new(cdsz, obj->reloc_targets_map_base);
 		if (!targets) {
 			return;
 		}
-		RzPVector *patchable_relocs = get_patchable_relocs(obj);
 		void **it;
-		rz_pvector_foreach (patchable_relocs, it) {
+		rz_pvector_foreach (obj->patchable_relocs, it) {
 			struct reloc_t *reloc = *it;
 			ut64 sym_addr = rz_bin_reloc_target_builder_get_target(targets, reloc->ord);
 			reloc->target = sym_addr;
-			_patch_reloc(obj, obj->buf_patched, reloc, sym_addr);
+			ut64 value = 0;
+			if (reloc_patch_value(obj, reloc, sym_addr, &value)) {
+				add_patch(obj, reloc->offset, RZ_MIN(sizeof(ut64), reloc->size), value);
+			}
 		}
 		rz_bin_reloc_target_builder_free(targets);
 	}
 
 	if (needs_chained_patch) {
 		// clang-format off
-		MACH0_(patch_chained_fixups)(obj, obj->buf_patched);
+		MACH0_(chained_fixups_foreach)(obj, chained_fixup_patch_cb, obj);
 		// clang-format on
 	}
+}
 
-	// from now on, all writes should propagate through to the actual file
-	rz_buf_sparse_set_write_mode(obj->buf_patched, RZ_BUF_SPARSE_WRITE_MODE_THROUGH);
+/**
+ * \brief Whether a virtual file with the patched relocs has to be provided
+ */
+RZ_API bool MACH0_(needs_patched_vfile)(const struct MACH0_(obj_t) * obj) {
+	rz_return_val_if_fail(obj, false);
+	return obj->has_patched_vfile;
+}
+
+/**
+ * \brief Writes all the patches computed by MACH0_(new_buf)() into \p out_buf
+ * \param obj Mach-O object
+ * \param out_buf output buffer (usually a sparse overlay of the file) where the patches are written
+ */
+RZ_API void MACH0_(apply_patches)(const struct MACH0_(obj_t) * obj, RZ_NONNULL RZ_OUT RzBuffer *out_buf) {
+	rz_return_if_fail(obj && out_buf);
+	const struct mach0_patch_t *patch;
+	rz_vector_foreach (&obj->patches, patch) {
+		ut8 tmp[8];
+		rz_write_ble(tmp, patch->value, false, patch->size * 8);
+		rz_buf_write_at(out_buf, patch->paddr, tmp, patch->size);
+	}
 }
