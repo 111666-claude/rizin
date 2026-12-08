@@ -12,12 +12,14 @@
 
 #define RELOCATION_INFO_SIZE 8 // sizeof(struct relocation_info)
 
-/**
- * \param buf buffer of at least RELOCATION_INFO_SIZE bytes
- */
-static void read_relocation_info(struct relocation_info *dst, ut8 *src, bool big_endian) {
-	dst->r_address = (st32)rz_read_at_ble32(src, 0, big_endian);
-	uint32_t field = rz_read_at_ble32(src, 4, big_endian);
+static bool read_relocation_info(RzBuffer *buf, ut64 *offset, struct relocation_info *dst, bool big_endian) {
+	ut32 address = 0;
+	ut32 field = 0;
+	if (!rz_buf_read_ble32_offset(buf, offset, &address, big_endian) ||
+		!rz_buf_read_ble32_offset(buf, offset, &field, big_endian)) {
+		return false;
+	}
+	dst->r_address = (st32)address;
 	if (big_endian) {
 		dst->r_type = field & rz_num_bitmask(4);
 		field >>= 4;
@@ -39,31 +41,30 @@ static void read_relocation_info(struct relocation_info *dst, ut8 *src, bool big
 		field >>= 1;
 		dst->r_type = field & rz_num_bitmask(4);
 	}
+	return true;
 }
 
 static int reloc_comparator(struct reloc_t *a, struct reloc_t *b, void *user) {
 	return a->addr - b->addr;
 }
 
-static void parse_relocation_info(struct MACH0_(obj_t) * bin, RzSkipList *relocs, ut32 offset, ut32 num) {
+static void parse_relocation_info(struct MACH0_(obj_t) * bin, RzBuffer *buf, RzSkipList *relocs, ut32 offset, ut32 num) {
 	if (!num || !offset || (st32)num < 0) {
 		return;
 	}
 
 	ut64 total_size = (ut64)num * RELOCATION_INFO_SIZE;
-	ut8 *infos = malloc(total_size);
-	if (!infos) {
-		return;
-	}
-	if (rz_buf_read_at(bin->b, offset, infos, total_size) < total_size) {
-		free(infos);
+	if ((ut64)offset + total_size > bin->size) {
 		return;
 	}
 
+	ut64 cursor = offset;
 	size_t i;
 	for (i = 0; i < num; i++) {
 		struct relocation_info a_info;
-		read_relocation_info(&a_info, infos + i * RELOCATION_INFO_SIZE, bin->big_endian);
+		if (!read_relocation_info(buf, &cursor, &a_info, bin->big_endian)) {
+			return;
+		}
 		ut32 sym_num = a_info.r_symbolnum;
 		if (sym_num >= bin->nsymtab) {
 			continue;
@@ -77,7 +78,6 @@ static void parse_relocation_info(struct MACH0_(obj_t) * bin, RzSkipList *relocs
 
 		struct reloc_t *reloc = RZ_NEW0(struct reloc_t);
 		if (!reloc) {
-			free(infos);
 			free(sym_name);
 			return;
 		}
@@ -94,7 +94,6 @@ static void parse_relocation_info(struct MACH0_(obj_t) * bin, RzSkipList *relocs
 		rz_skiplist_insert(relocs, reloc);
 		free(sym_name);
 	}
-	free(infos);
 }
 
 static bool is_valid_ordinal_table_size(ut64 size) {
@@ -193,7 +192,7 @@ static void parse_relocs_from_chained_fixups(RzSkipList *dst, struct MACH0_(obj_
 	// clang-format on
 }
 
-RZ_API void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin,
+RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *buf,
 	RZ_NONNULL BindOpcodesThreadedTableSizeCb threaded_table_size_cb,
 	RZ_NULLABLE BindOpcodesBindCb do_bind_cb,
 	RZ_NONNULL BindOpcodesThreadedApplyCb threaded_apply_cb,
@@ -251,10 +250,12 @@ RZ_API void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin,
 		return;
 	}
 
-	int len = rz_buf_read_at(bin->b, bin->dyld_info->bind_off, opcodes, bind_size);
-	len += rz_buf_read_at(bin->b, bin->dyld_info->lazy_bind_off, opcodes + bind_size, lazy_size);
-	len += rz_buf_read_at(bin->b, bin->dyld_info->weak_bind_off, opcodes + bind_size + lazy_size, weak_size);
-	if (len < amount) {
+	ut64 bind_off = bin->dyld_info->bind_off;
+	ut64 lazy_off = bin->dyld_info->lazy_bind_off;
+	ut64 weak_off = bin->dyld_info->weak_bind_off;
+	if (!rz_buf_read_offset(buf, &bind_off, opcodes, bind_size) ||
+		!rz_buf_read_offset(buf, &lazy_off, opcodes + bind_size, lazy_size) ||
+		!rz_buf_read_offset(buf, &weak_off, opcodes + bind_size + lazy_size, weak_size)) {
 		RZ_LOG_ERROR("Error: read (dyld_info bind) at 0x%08" PFMT64x "\n", (ut64)(size_t)bin->dyld_info->bind_off);
 		RZ_FREE(opcodes);
 		return;
@@ -482,13 +483,13 @@ static void threaded_apply(int seg_idx, ut64 seg_off, void *user) {
 	// We only consider classic non-threaded binds here
 }
 
-static void parse_relocs_from_bind_opcodes(RzSkipList *dst, struct MACH0_(obj_t) * bin) {
+static void parse_relocs_from_bind_opcodes(RzSkipList *dst, struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	BindCommandsRelocsCtx ctx = {
 		.bin = bin,
 		.dst = dst
 	};
 	// clang-format off
-	MACH0_(bind_opcodes_foreach)(bin, threaded_table_size, do_bind, threaded_apply, &ctx);
+	MACH0_(bind_opcodes_foreach)(bin, buf, threaded_table_size, do_bind, threaded_apply, &ctx);
 	// clang-format on
 }
 
@@ -514,30 +515,36 @@ static void parse_relocs_from_indirect_syms(RzSkipList *dst, struct MACH0_(obj_t
 	}
 }
 
-static void parse_relocs_from_extrels(RzSkipList *dst, struct MACH0_(obj_t) * bin) {
+static void parse_relocs_from_extrels(RzSkipList *dst, struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	if (!bin->symtab || !bin->dysymtab.extreloff || !bin->dysymtab.nextrel) {
 		return;
 	}
-	parse_relocation_info(bin, dst, bin->dysymtab.extreloff, bin->dysymtab.nextrel);
+	parse_relocation_info(bin, buf, dst, bin->dysymtab.extreloff, bin->dysymtab.nextrel);
 }
 
-RZ_BORROW RzSkipList /* struct reloc_t * */ *MACH0_(get_relocs)(struct MACH0_(obj_t) * bin) {
-	rz_return_val_if_fail(bin, NULL);
-	if (bin->relocs_parsed) {
-		return bin->relocs;
-	}
-	bin->relocs_parsed = true;
+/**
+ * \brief Parses all the relocations of the binary and stores them into bin->relocs
+ */
+RZ_IPI void MACH0_(parse_relocs)(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
+	rz_return_if_fail(bin && buf);
 	bin->relocs = rz_skiplist_new((RzListFree)&free, (RzListComparator)&reloc_comparator);
 	if (!bin->relocs) {
-		return NULL;
+		return;
 	}
 	if (MACH0_(has_chained_fixups)(bin)) {
 		parse_relocs_from_chained_fixups(bin->relocs, bin);
 	} else {
-		parse_relocs_from_bind_opcodes(bin->relocs, bin);
+		parse_relocs_from_bind_opcodes(bin->relocs, bin, buf);
 		parse_relocs_from_indirect_syms(bin->relocs, bin);
-		parse_relocs_from_extrels(bin->relocs, bin);
+		parse_relocs_from_extrels(bin->relocs, bin, buf);
 	}
+}
+
+/**
+ * \brief Returns the relocations parsed by MACH0_(new_buf)()
+ */
+RZ_BORROW RzSkipList /* struct reloc_t * */ *MACH0_(get_relocs)(struct MACH0_(obj_t) * bin) {
+	rz_return_val_if_fail(bin, NULL);
 	return bin->relocs;
 }
 
@@ -604,7 +611,7 @@ RZ_API ut64 MACH0_(reloc_targets_map_base)(RzBinFile *bf, struct MACH0_(obj_t) *
 	return obj->reloc_targets_map_base;
 }
 
-static bool _patch_reloc(struct MACH0_(obj_t) * bin, struct reloc_t *reloc, ut64 symbol_at) {
+static bool _patch_reloc(struct MACH0_(obj_t) * bin, RzBuffer *out_buf, struct reloc_t *reloc, ut64 symbol_at) {
 	ut64 pc = reloc->addr;
 	ut64 ins_len = 0;
 
@@ -644,7 +651,7 @@ static bool _patch_reloc(struct MACH0_(obj_t) * bin, struct reloc_t *reloc, ut64
 
 	ut8 buf[8];
 	rz_write_ble(buf, val, false, reloc->size * 8);
-	rz_buf_write_at(bin->buf_patched, reloc->offset, buf, RZ_MIN(sizeof(buf), reloc->size));
+	rz_buf_write_at(out_buf, reloc->offset, buf, RZ_MIN(sizeof(buf), reloc->size));
 	return true;
 }
 
@@ -654,7 +661,7 @@ static bool _patch_reloc(struct MACH0_(obj_t) * bin, struct reloc_t *reloc, ut64
  * This patches both classic Mach-O relocs and modern dyld chained pointers
  */
 RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
-	rz_return_if_fail(obj);
+	rz_return_if_fail(bf && bf->buf && obj);
 	if (obj->relocs_patched) {
 		return;
 	}
@@ -664,7 +671,7 @@ RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
 		return;
 	}
 	obj->relocs_patched = true; // run this function just once (lazy relocs patching)
-	obj->buf_patched = rz_buf_new_sparse_overlay(obj->b, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
+	obj->buf_patched = rz_buf_new_sparse_overlay(bf->buf, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
 	if (!obj->buf_patched) {
 		return;
 	}
@@ -685,7 +692,7 @@ RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj) {
 			struct reloc_t *reloc = *it;
 			ut64 sym_addr = rz_bin_reloc_target_builder_get_target(targets, reloc->ord);
 			reloc->target = sym_addr;
-			_patch_reloc(obj, reloc, sym_addr);
+			_patch_reloc(obj, obj->buf_patched, reloc, sym_addr);
 		}
 		rz_bin_reloc_target_builder_free(targets);
 	}

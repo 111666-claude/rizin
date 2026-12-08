@@ -164,20 +164,44 @@ RZ_API RZ_OWN char *MACH0_(chained_import_read_symbol_name)(struct MACH0_(obj_t)
 }
 
 RZ_API RZ_OWN char *MACH0_(read_chained_symbol)(struct MACH0_(obj_t) * obj, ut32 name_offset) {
-	ut64 paddr = obj->chained_fixups.symbols_base_paddr;
-	if (paddr == UT64_MAX) {
+	const struct mach0_chained_fixups_t *cf = &obj->chained_fixups;
+	if (cf->symbols_base_paddr == UT64_MAX) {
 		return NULL;
 	}
-	paddr += name_offset;
-	return rz_buf_get_nstring(obj->b, paddr, RZ_BIN_MACH0_STRING_LENGTH, false);
+	if (!cf->symbols || name_offset >= cf->symbols_size) {
+		return rz_str_dup("");
+	}
+	size_t max_len = RZ_MIN(cf->symbols_size - name_offset, RZ_BIN_MACH0_STRING_LENGTH);
+	return rz_str_ndup(cf->symbols + name_offset, max_len);
 }
 
-RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset, ut32 size) {
+/**
+ * rief Copies the strings referenced by the chained imports
+ */
+static void parse_chained_symbols(RzBuffer *buf, ut64 base, ut64 end, struct mach0_chained_fixups_t *cf) {
+	if (base >= end) {
+		return;
+	}
+	ut64 size = end - base;
+	char *symbols = calloc(size + 1, 1);
+	if (!symbols) {
+		return;
+	}
+	ut64 offset = base;
+	if (!rz_buf_read_offset(buf, &offset, (ut8 *)symbols, size)) {
+		free(symbols);
+		return;
+	}
+	cf->symbols = symbols;
+	cf->symbols_size = size;
+}
+
+RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut32 offset, ut32 size) {
 	struct dyld_chained_fixups_header header;
 	if (size < sizeof(header)) {
 		return false;
 	}
-	if (!read_dyld_chained_fixups_header(&header, bin->b, offset)) {
+	if (!read_dyld_chained_fixups_header(&header, buf, offset)) {
 		return false;
 	}
 	if (header.fixups_version > 0) {
@@ -188,7 +212,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset
 	if (header.starts_offset > size) {
 		return false;
 	}
-	if (!rz_buf_read_le32_at(bin->b, starts_at, &bin->chained_fixups.starts_count)) {
+	if (!rz_buf_read_le32_at(buf, starts_at, &bin->chained_fixups.starts_count)) {
 		return false;
 	}
 	struct mach0_chained_fixups_t *cf = &bin->chained_fixups;
@@ -205,7 +229,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset
 	}
 	for (size_t i = 0; i < max_count; i++) {
 		ut32 seg_off = 0;
-		if (!rz_buf_read_le32_at(bin->b, cursor, &seg_off)) {
+		if (!rz_buf_read_le32_at(buf, cursor, &seg_off)) {
 			RZ_LOG_ERROR("Failed to read segment offset at: %" PFMT64x "\n", cursor);
 			return false;
 		} else if (!seg_off) {
@@ -217,7 +241,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset
 			return false;
 		}
 		cf->starts[i] = cur_seg;
-		if (!read_dyld_chained_starts_in_segment(cur_seg, bin->b, starts_at + seg_off)) {
+		if (!read_dyld_chained_starts_in_segment(cur_seg, buf, starts_at + seg_off)) {
 			return false;
 		}
 		if (cur_seg->page_count > 0) {
@@ -228,7 +252,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset
 			}
 			ut64 offset_page = starts_at + seg_off + 22;
 			for (size_t j = 0; j < cur_seg->page_count; ++j) {
-				if (!rz_buf_read_le16_offset(bin->b, &offset_page, &page_start[j])) {
+				if (!rz_buf_read_le16_offset(buf, &offset_page, &page_start[j])) {
 					free(page_start);
 					return false;
 				}
@@ -238,11 +262,12 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset
 		cursor += sizeof(ut32);
 	}
 
-	parse_chained_imports(bin->b, offset, &header, cf);
+	parse_chained_imports(buf, offset, &header, cf);
 
 	if (header.symbols_format == 0) {
 		// Only 0 is implemented in ld64 at the time of writing
 		cf->symbols_base_paddr = (ut64)offset + header.symbols_offset;
+		parse_chained_symbols(buf, cf->symbols_base_paddr, RZ_MIN((ut64)offset + size, bin->size), cf);
 	} else {
 		RZ_LOG_WARN("Unsupported Mach-O chained symbols format: %d\n", (int)header.symbols_format);
 		cf->symbols_base_paddr = UT64_MAX;
@@ -331,7 +356,7 @@ static void reconstruct_threaded_apply(int seg_idx, ut64 seg_off, void *user) {
 	}
 }
 
-RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin) {
+RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	struct mach0_chained_fixups_t *cf = &bin->chained_fixups;
 	cf->starts_count = bin->nsegs;
 	cf->starts = RZ_NEWS0(struct rz_dyld_chained_starts_in_segment *, cf->starts_count);
@@ -343,7 +368,7 @@ RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t
 		.bin = bin
 	};
 	// clang-format off
-	MACH0_(bind_opcodes_foreach)(bin, reconstruct_threaded_table_size, reconstruct_threaded_bind, reconstruct_threaded_apply, &ctx);
+	MACH0_(bind_opcodes_foreach)(bin, buf, reconstruct_threaded_table_size, reconstruct_threaded_bind, reconstruct_threaded_apply, &ctx);
 	// clang-format on
 	if (!ctx.found_threaded) {
 		// found no BIND_OPCODE_THREADED to reconstruct chained relocs from,
@@ -367,9 +392,15 @@ static bool read_raw_ptr(ut16 fmt, RzBuffer *buf, ut64 cursor, ut64 *out) {
 	return rz_buf_read_le64_at(buf, cursor, out);
 }
 
-RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_chained_fixup_foreach_cb cb, void *user) {
-	rz_return_if_fail(obj && cb);
-	ut64 eob = rz_buf_size(obj->b);
+/**
+ * \brief Walks all the chained pointers and stores them into obj->chained_fixups.fixups
+ */
+RZ_IPI void MACH0_(parse_chained_fixups_pointers)(struct MACH0_(obj_t) * obj, RzBuffer *buf) {
+	rz_return_if_fail(obj && buf);
+	if (!obj->chained_fixups.starts) {
+		return;
+	}
+	ut64 eob = obj->size;
 	ut64 nsegs_to_rebase = RZ_MIN(obj->chained_fixups.starts_count, obj->nsegs);
 	for (int i = 0; i < nsegs_to_rebase; i++) {
 		if (!obj->chained_fixups.starts[i]) {
@@ -394,7 +425,7 @@ RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_cha
 			ut64 cursor = start + page_idx * page_size + page_start;
 			while (cursor < eob && cursor < end) {
 				ut64 raw_ptr = 0;
-				if (!read_raw_ptr(segment->pointer_format, obj->b, cursor, &raw_ptr)) {
+				if (!read_raw_ptr(segment->pointer_format, buf, cursor, &raw_ptr)) {
 					break;
 				}
 				struct mach0_chained_fixup_t fixup = {
@@ -533,7 +564,7 @@ RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_cha
 					goto break_it_all;
 				}
 				if (cursor <= eob - fixup.size) {
-					cb(&fixup, user);
+					rz_vector_push(&obj->chained_fixups.fixups, &fixup);
 				}
 				cursor += delta * stride;
 				if (!delta) {
@@ -544,6 +575,14 @@ RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_cha
 				break;
 			}
 		}
+	}
+}
+
+RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_chained_fixup_foreach_cb cb, void *user) {
+	rz_return_if_fail(obj && cb);
+	struct mach0_chained_fixup_t *fixup;
+	rz_vector_foreach (&obj->chained_fixups.fixups, fixup) {
+		cb(fixup, user);
 	}
 }
 
@@ -559,17 +598,17 @@ RZ_API bool MACH0_(segment_has_chained_fixups)(struct MACH0_(obj_t) * obj, size_
 }
 
 static void fixups_patch_cb(struct mach0_chained_fixup_t *fixup, void *user) {
-	RzBuffer *dst = user;
+	RzBuffer *out_buf = user;
 	if (fixup->is_bind) {
 		// patching bind relocs is handled in MACH0_(patch_relocs)() before already
 		return;
 	}
 	switch (fixup->size) {
 	case 4:
-		rz_buf_write_le32_at(dst, fixup->paddr, fixup->result);
+		rz_buf_write_le32_at(out_buf, fixup->paddr, fixup->result);
 		break;
 	case 8:
-		rz_buf_write_le64_at(dst, fixup->paddr, fixup->result);
+		rz_buf_write_le64_at(out_buf, fixup->paddr, fixup->result);
 		break;
 	default:
 		rz_warn_if_reached();
@@ -578,10 +617,13 @@ static void fixups_patch_cb(struct mach0_chained_fixup_t *fixup, void *user) {
 }
 
 /**
- * Patch all non-bind chained fixups into \p dst
+ * \brief Patches all the non-bind chained fixups parsed by MACH0_(new_buf)() into \p out_buf
+ * \param obj Mach-O object containing the parsed chained fixups
+ * \param out_buf output buffer where the fixups are written
  */
-RZ_API void MACH0_(patch_chained_fixups)(struct MACH0_(obj_t) * obj, RzBuffer *dst) {
+RZ_API void MACH0_(patch_chained_fixups)(struct MACH0_(obj_t) * obj, RZ_NONNULL RZ_OUT RzBuffer *out_buf) {
+	rz_return_if_fail(obj && out_buf);
 	// clang-format off
-	MACH0_(chained_fixups_foreach)(obj, fixups_patch_cb, dst);
+	MACH0_(chained_fixups_foreach)(obj, fixups_patch_cb, out_buf);
 	// clang-format on
 }

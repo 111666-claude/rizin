@@ -119,6 +119,9 @@ struct mach0_chained_fixups_t {
 	enum dyld_chained_import_format imports_format;
 	RzVector /*<void>*/ imports; // contained type is dynamically specified by imports_format above
 	ut64 symbols_base_paddr; ///< base addr of all string referenced name_offset in dyld_chained_import* structs
+	char *symbols; ///< copy of the strings referenced by name_offset in dyld_chained_import* structs
+	ut64 symbols_size; ///< size of symbols
+	RzVector /*<struct mach0_chained_fixup_t>*/ fixups; ///< all the chained pointers, resolved at parse time
 };
 
 /**
@@ -269,7 +272,6 @@ struct MACH0_(obj_t) {
 	ut64 entry;
 	bool big_endian;
 	const char *file;
-	RzBuffer *b;
 	ut32 platform; ///< MACH0_PLATFORM_*, or an unknown value from the bin, or UT32_MAX if not determined
 	Sdb *kv;
 	bool has_pac_sections;
@@ -292,11 +294,10 @@ struct MACH0_(obj_t) {
 	ut64 main_fallback; ///< main address detected via the x86 heuristic, used when LC_MAIN points to 0
 
 	RzPVector /*<RzBinSection *>*/ *sections_cache;
-	RzSkipList /* struct reloc_t * */ *relocs; ///< lazily loaded, use only MACH0_(get_relocs)() to access this
-	bool relocs_parsed; ///< whether relocs have already been parsed and relocs is filled (or NULL on error)
+	RzSkipList /* struct reloc_t * */ *relocs; ///< parsed relocations, NULL on error
 	bool reloc_targets_map_base_calculated;
 	bool relocs_patched;
-	RzBuffer *buf_patched;
+	RzBuffer *buf_patched; ///< overlay over the original file with relocs patched
 	ut64 reloc_targets_map_base;
 	RzPVector /*<struct reloc_t *>*/ *patchable_relocs; ///< weak pointers to relocs in `relocs` which should be patched
 	RzHash *hash;
@@ -347,11 +348,13 @@ RZ_API RZ_OWN char *MACH0_(get_name)(const struct MACH0_(obj_t) * mo, ut32 strid
 RZ_API ut64 MACH0_(paddr_to_vaddr)(const struct MACH0_(obj_t) * bin, ut64 offset);
 RZ_API ut64 MACH0_(vaddr_to_paddr)(const struct MACH0_(obj_t) * bin, ut64 addr);
 
-RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset, ut32 size);
-RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin);
+RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut32 offset, ut32 size);
+RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
+RZ_IPI void MACH0_(parse_chained_fixups_pointers)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
+RZ_IPI void MACH0_(parse_relocs)(struct MACH0_(obj_t) * bin, RzBuffer *buf);
 RZ_API bool MACH0_(has_chained_fixups)(struct MACH0_(obj_t) * obj);
 RZ_API bool MACH0_(segment_has_chained_fixups)(struct MACH0_(obj_t) * obj, size_t seg_index);
-RZ_API void MACH0_(patch_chained_fixups)(struct MACH0_(obj_t) * obj, RzBuffer *dst);
+RZ_API void MACH0_(patch_chained_fixups)(struct MACH0_(obj_t) * obj, RZ_NONNULL RZ_OUT RzBuffer *out_buf);
 RZ_API void MACH0_(chained_fixups_foreach)(struct MACH0_(obj_t) * obj, mach0_chained_fixup_foreach_cb cb, void *user);
 RZ_API size_t MACH0_(chained_imports_count)(struct MACH0_(obj_t) * obj);
 RZ_API bool MACH0_(get_chained_import)(struct MACH0_(obj_t) * obj, ut32 ordinal, struct MACH0_(chained_import_t) * dst);
@@ -367,7 +370,7 @@ RZ_API void MACH0_(patch_relocs)(RzBinFile *bf, struct MACH0_(obj_t) * obj);
 typedef void (*BindOpcodesThreadedTableSizeCb)(ut64 table_size, void *user);
 typedef void (*BindOpcodesBindCb)(ut64 paddr, ut64 vaddr, st64 addend, ut8 rel_type, int lib_ord, int sym_ord, const char *sym_name, void *user);
 typedef void (*BindOpcodesThreadedApplyCb)(int seg_idx, ut64 seg_off, void *user);
-RZ_API void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin,
+RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *buf,
 	RZ_NONNULL BindOpcodesThreadedTableSizeCb threaded_table_size_cb,
 	RZ_NULLABLE BindOpcodesBindCb do_bind_cb,
 	RZ_NONNULL BindOpcodesThreadedApplyCb threaded_apply_cb,

@@ -217,22 +217,22 @@ RZ_API bool rz_xnu_kernelcache_parse_pointer(RzXNUKernelCacheParsedPointer *ptr,
 }
 
 RZ_API RzBuffer *rz_xnu_kernelcache_new_patched_buf(RzXNUKernelCacheObj *obj) {
-	RzBuffer *r = rz_buf_new_sparse_overlay(obj->cache_buf, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
-	if (!r) {
+	RzBuffer *out_buf = rz_buf_new_sparse_overlay(obj->cache_buf, RZ_BUF_SPARSE_WRITE_MODE_SPARSE);
+	if (!out_buf) {
 		return NULL;
 	}
 
 	if (MACH0_(has_chained_fixups)(obj->mach0)) {
 		// clang-format off
-		MACH0_(patch_chained_fixups)(obj->mach0, r);
+		MACH0_(patch_chained_fixups)(obj->mach0, out_buf);
 		// clang-format on
 	} else if (obj->rebase_info) {
-		rebase_buffer(obj, r);
+		rebase_buffer(obj, out_buf);
 	}
 
 	// from now on, all writes should propagate through to the actual file
-	rz_buf_sparse_set_write_mode(r, RZ_BUF_SPARSE_WRITE_MODE_THROUGH);
-	return r;
+	rz_buf_sparse_set_write_mode(out_buf, RZ_BUF_SPARSE_WRITE_MODE_THROUGH);
+	return out_buf;
 }
 
 RZ_API bool rz_xnu_kernelcache_needs_rebasing(RzXNUKernelCacheObj *obj) {
