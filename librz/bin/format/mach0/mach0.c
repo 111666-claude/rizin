@@ -20,14 +20,36 @@
 	if (mo->options.verbose) \
 	eprintf
 
+/**
+ * The code signature blobs (super blob, blob indexes, code directory, etc..)
+ * are always stored as big endian, regardless of the endianness of the binary.
+ */
+#define MACH0_CS_BIG_ENDIAN true
+
+// on-disk size of the segment and section structures
+#if RZ_BIN_MACH064
+#define MACH0_SEGMENT_COMMAND_SIZE 72
+#define MACH0_SECTION_SIZE         80
+#else
+#define MACH0_SEGMENT_COMMAND_SIZE 56
+#define MACH0_SECTION_SIZE         68
+#endif
+
+/**
+ * Reads a value which has the size of the word of the binary (4 bytes for mach0, 8 bytes for mach064)
+ */
+#if RZ_BIN_MACH064
+#define mach0_read_word_offset rz_buf_read_ble64_offset
+#else
+#define mach0_read_word_offset rz_buf_read_ble32_offset
+#endif
+
 typedef struct {
 	struct symbol_t *symbols;
 	int j;
 	int symbols_count;
 	HtSP *hash;
 } SymCtx;
-
-typedef void (*ExportsIterator)(struct MACH0_(obj_t) * bin, const char *name, ut64 flags, ut64 offset, void *ctx);
 
 typedef struct {
 	ut8 *node;
@@ -36,11 +58,30 @@ typedef struct {
 	ut8 *next_child;
 } TrieState;
 
-// OMG; THIS SHOULD BE KILLED; this var exposes the local native endian, which is completely unnecessary
-// USE THIS: int ws = bf->o->info->big_endian;
-#define mach0_endian 1
+/**
+ * \brief Layout of the code directory blob of a code signature
+ */
+typedef struct {
+	ut32 magic; ///< magic number (CSMAGIC_CODEDIRECTORY)
+	ut32 length; ///< total length of CodeDirectory blob
+	ut32 version; ///< compatibility version
+	ut32 flags; ///< setup and mode flags
+	ut32 hashOffset; ///< offset of hash slot element at index zero
+	ut32 identOffset; ///< offset of identifier string
+	ut32 nSpecialSlots; ///< number of special hash slots
+	ut32 nCodeSlots; ///< number of ordinary (code) hash slots
+	ut32 codeLimit; ///< limit to main image signature range
+	ut8 hashSize; ///< size of each hash in bytes
+	ut8 hashType; ///< type of hash (cdHashType* constants)
+	ut8 platform; ///< unused (must be zero)
+	ut8 pageSize; ///< log2(page size in bytes); 0 => infinite
+	ut32 spare2; ///< unused (must be zero)
+	// the fields below are available only on newer versions
+	ut32 scatterOffset;
+	ut32 teamIDOffset;
+} CSCodeDirectory;
 
-static ut64 entry_to_vaddr(struct MACH0_(obj_t) * bin) {
+static ut64 entry_to_vaddr(const struct MACH0_(obj_t) * bin) {
 	switch (bin->main_cmd.cmd) {
 	case LC_MAIN:
 		return bin->entry + bin->baddr;
@@ -52,7 +93,7 @@ static ut64 entry_to_vaddr(struct MACH0_(obj_t) * bin) {
 	}
 }
 
-RZ_API ut64 MACH0_(vaddr_to_paddr)(struct MACH0_(obj_t) * bin, ut64 addr) {
+RZ_API ut64 MACH0_(vaddr_to_paddr)(const struct MACH0_(obj_t) * bin, ut64 addr) {
 	if (bin->segs) {
 		size_t i;
 		for (i = 0; i < bin->nsegs; i++) {
@@ -66,7 +107,7 @@ RZ_API ut64 MACH0_(vaddr_to_paddr)(struct MACH0_(obj_t) * bin, ut64 addr) {
 	return 0;
 }
 
-RZ_API ut64 MACH0_(paddr_to_vaddr)(struct MACH0_(obj_t) * bin, ut64 offset) {
+RZ_API ut64 MACH0_(paddr_to_vaddr)(const struct MACH0_(obj_t) * bin, ut64 offset) {
 	if (bin->segs) {
 		size_t i;
 		for (i = 0; i < bin->nsegs; i++) {
@@ -88,6 +129,53 @@ static ut64 pa2va(RzBinFile *bf, ut64 offset) {
 	}
 	struct MACH0_(obj_t) *bin = bf->o->bin_obj;
 	return bin ? MACH0_(paddr_to_vaddr)(bin, offset) : offset;
+}
+
+/**
+ * \brief Reads a NUL terminated string at the given offset
+ *
+ * \param  b               The buffer to read from
+ * \param  offset          The offset to read from, which is updated to point after the string
+ * \param  max_len         The maximum number of bytes to read
+ * \param  must_find_null  When true, returns NULL if the end of the buffer is reached before the NUL byte
+ * \return                 The string or NULL on failure
+ */
+static char *mach0_read_string_offset(RzBuffer *b, ut64 *offset, ut64 max_len, bool must_find_null) {
+	RzStrBuf sb;
+	rz_strbuf_init(&sb);
+	for (ut64 i = 0; i < max_len; i++) {
+		ut8 ch = 0;
+		if (!rz_buf_read8_offset(b, offset, &ch)) {
+			if (must_find_null) {
+				rz_strbuf_fini(&sb);
+				return NULL;
+			}
+			break;
+		}
+		if (!ch) {
+			break;
+		}
+		rz_strbuf_append_n(&sb, (const char *)&ch, 1);
+	}
+	return rz_strbuf_drain_nofree(&sb);
+}
+
+static bool mach0_read_ut32_array_offset(RzBuffer *b, ut64 *offset, ut32 *array, size_t count, bool big_endian) {
+	for (size_t i = 0; i < count; ++i) {
+		if (!rz_buf_read_ble32_offset(b, offset, &array[i], big_endian)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool mach0_read_ut64_array_offset(RzBuffer *b, ut64 *offset, ut64 *array, size_t count, bool big_endian) {
+	for (size_t i = 0; i < count; ++i) {
+		if (!rz_buf_read_ble64_offset(b, offset, &array[i], big_endian)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 static void init_sdb_formats(struct MACH0_(obj_t) * bin) {
@@ -199,44 +287,356 @@ static void init_sdb_formats(struct MACH0_(obj_t) * bin) {
 		"(mach0_load_command_type)cmd cmdsize flavor count");
 }
 
-static bool init_hdr(struct MACH0_(obj_t) * bin) {
-	ut8 magicbytes[4] = { 0 };
-	ut8 machohdrbytes[sizeof(struct MACH0_(mach_header))] = { 0 };
-	int len;
+/* Structure parsers; each of them reads the structure at *offset and moves the offset after it. */
 
-	if (rz_buf_read_at(bin->b, 0 + bin->options.header_at, magicbytes, 4) < 1) {
+static bool mach0_init_mach_header(RzBuffer *b, ut64 *offset, struct MACH0_(mach_header) * hdr, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &hdr->magic, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->cputype, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->cpusubtype, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->filetype, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->ncmds, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->sizeofcmds, big_endian) &&
+#if RZ_BIN_MACH064
+		rz_buf_read_ble32_offset(b, offset, &hdr->flags, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &hdr->reserved, big_endian);
+#else
+		rz_buf_read_ble32_offset(b, offset, &hdr->flags, big_endian);
+#endif
+}
+
+static bool mach0_init_load_command(RzBuffer *b, ut64 *offset, struct load_command *lc, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &lc->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &lc->cmdsize, big_endian);
+}
+
+static bool mach0_init_segment_command(RzBuffer *b, ut64 *offset, struct MACH0_(segment_command) * seg, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &seg->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &seg->cmdsize, big_endian) &&
+		rz_buf_read_offset(b, offset, (ut8 *)seg->segname, sizeof(seg->segname)) &&
+		mach0_read_word_offset(b, offset, &seg->vmaddr, big_endian) &&
+		mach0_read_word_offset(b, offset, &seg->vmsize, big_endian) &&
+		mach0_read_word_offset(b, offset, &seg->fileoff, big_endian) &&
+		mach0_read_word_offset(b, offset, &seg->filesize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &seg->maxprot, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &seg->initprot, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &seg->nsects, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &seg->flags, big_endian);
+}
+
+static bool mach0_init_section(RzBuffer *b, ut64 *offset, struct MACH0_(section) * sect, bool big_endian) {
+	return rz_buf_read_offset(b, offset, (ut8 *)sect->sectname, sizeof(sect->sectname)) &&
+		rz_buf_read_offset(b, offset, (ut8 *)sect->segname, sizeof(sect->segname)) &&
+		mach0_read_word_offset(b, offset, &sect->addr, big_endian) &&
+		mach0_read_word_offset(b, offset, &sect->size, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->offset, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->align, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->reloff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->nreloc, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->flags, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->reserved1, big_endian) &&
+#if RZ_BIN_MACH064
+		rz_buf_read_ble32_offset(b, offset, &sect->reserved2, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sect->reserved3, big_endian);
+#else
+		rz_buf_read_ble32_offset(b, offset, &sect->reserved2, big_endian);
+#endif
+}
+
+static bool mach0_init_symtab_command(RzBuffer *b, ut64 *offset, struct symtab_command *st, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &st->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &st->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &st->symoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &st->nsyms, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &st->stroff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &st->strsize, big_endian);
+}
+
+static bool mach0_init_nlist(RzBuffer *b, ut64 *offset, struct MACH0_(nlist) * nl, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &nl->n_strx, big_endian) &&
+		rz_buf_read8_offset(b, offset, &nl->n_type) &&
+		rz_buf_read8_offset(b, offset, &nl->n_sect) &&
+		rz_buf_read_ble16_offset(b, offset, (ut16 *)&nl->n_desc, big_endian) &&
+		mach0_read_word_offset(b, offset, &nl->n_value, big_endian);
+}
+
+static bool mach0_init_dysymtab_command(RzBuffer *b, ut64 *offset, struct dysymtab_command *dy, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &dy->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->ilocalsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nlocalsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->iextdefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nextdefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->iundefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nundefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->tocoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->ntoc, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->modtaboff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nmodtab, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->extrefsymoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nextrefsyms, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->indirectsymoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nindirectsyms, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->extreloff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nextrel, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->locreloff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->nlocrel, big_endian);
+}
+
+static bool mach0_init_dylib_table_of_contents(RzBuffer *b, ut64 *offset, struct dylib_table_of_contents *toc, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &toc->symbol_index, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &toc->module_index, big_endian);
+}
+
+static bool mach0_init_dylib_module(RzBuffer *b, ut64 *offset, struct MACH0_(dylib_module) * mod, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &mod->module_name, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->iextdefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->nextdefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->irefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->nrefsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->ilocalsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->nlocalsym, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->iextrel, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->nextrel, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->iinit_iterm, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->ninit_nterm, big_endian) &&
+#if RZ_BIN_MACH064
+		rz_buf_read_ble32_offset(b, offset, &mod->objc_module_info_size, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &mod->objc_module_info_addr, big_endian);
+#else
+		rz_buf_read_ble32_offset(b, offset, &mod->objc_module_info_addr, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &mod->objc_module_info_size, big_endian);
+#endif
+}
+
+static bool mach0_init_linkedit_data_command(RzBuffer *b, ut64 *offset, struct linkedit_data_command *link, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &link->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &link->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &link->dataoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &link->datasize, big_endian);
+}
+
+static bool mach0_init_blob(RzBuffer *b, ut64 *offset, struct blob_t *blob) {
+	return rz_buf_read_ble32_offset(b, offset, &blob->magic, MACH0_CS_BIG_ENDIAN) &&
+		rz_buf_read_ble32_offset(b, offset, &blob->length, MACH0_CS_BIG_ENDIAN);
+}
+
+static bool mach0_init_super_blob(RzBuffer *b, ut64 *offset, struct super_blob_t *super) {
+	return mach0_init_blob(b, offset, &super->blob) &&
+		rz_buf_read_ble32_offset(b, offset, &super->count, MACH0_CS_BIG_ENDIAN);
+}
+
+static bool mach0_init_blob_index(RzBuffer *b, ut64 *offset, struct blob_index_t *index) {
+	return rz_buf_read_ble32_offset(b, offset, &index->type, MACH0_CS_BIG_ENDIAN) &&
+		rz_buf_read_ble32_offset(b, offset, &index->offset, MACH0_CS_BIG_ENDIAN);
+}
+
+static bool mach0_init_code_directory(RzBuffer *b, ut64 *offset, CSCodeDirectory *cd) {
+	if (!rz_buf_read_ble32_offset(b, offset, &cd->magic, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->length, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->version, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->flags, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->hashOffset, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->identOffset, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->nSpecialSlots, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->nCodeSlots, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->codeLimit, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read8_offset(b, offset, &cd->hashSize) ||
+		!rz_buf_read8_offset(b, offset, &cd->hashType) ||
+		!rz_buf_read8_offset(b, offset, &cd->platform) ||
+		!rz_buf_read8_offset(b, offset, &cd->pageSize) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->spare2, MACH0_CS_BIG_ENDIAN)) {
 		return false;
 	}
-	if (rz_read_le32(magicbytes) == 0xfeedface) {
-		bin->big_endian = false;
-	} else if (rz_read_be32(magicbytes) == 0xfeedface) {
-		bin->big_endian = true;
-	} else if (rz_read_le32(magicbytes) == FAT_MAGIC) {
-		bin->big_endian = false;
-	} else if (rz_read_be32(magicbytes) == FAT_MAGIC) {
-		bin->big_endian = true;
-	} else if (rz_read_le32(magicbytes) == 0xfeedfacf) {
-		bin->big_endian = false;
-	} else if (rz_read_be32(magicbytes) == 0xfeedfacf) {
-		bin->big_endian = true;
-	} else {
+	// optional fields, which depends on the code directory version
+	if (!rz_buf_read_ble32_offset(b, offset, &cd->scatterOffset, MACH0_CS_BIG_ENDIAN) ||
+		!rz_buf_read_ble32_offset(b, offset, &cd->teamIDOffset, MACH0_CS_BIG_ENDIAN)) {
+		cd->scatterOffset = 0;
+		cd->teamIDOffset = 0;
+	}
+	return true;
+}
+
+static bool mach0_init_thread_command(RzBuffer *b, ut64 *offset, struct thread_command *thread, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &thread->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &thread->cmdsize, big_endian);
+}
+
+static bool mach0_init_x86_thread_state32(RzBuffer *b, ut64 *offset, struct x86_thread_state32 *ts, bool big_endian) {
+	// all the registers are 32 bits wide
+	return mach0_read_ut32_array_offset(b, offset, (ut32 *)ts, sizeof(*ts) / sizeof(ut32), big_endian);
+}
+
+static bool mach0_init_x86_thread_state64(RzBuffer *b, ut64 *offset, struct x86_thread_state64 *ts, bool big_endian) {
+	// all the registers are 64 bits wide
+	return mach0_read_ut64_array_offset(b, offset, (ut64 *)ts, sizeof(*ts) / sizeof(ut64), big_endian);
+}
+
+static bool mach0_init_ppc_thread_state32(RzBuffer *b, ut64 *offset, struct ppc_thread_state32 *ts, bool big_endian) {
+	// all the registers are 32 bits wide
+	return mach0_read_ut32_array_offset(b, offset, (ut32 *)ts, sizeof(*ts) / sizeof(ut32), big_endian);
+}
+
+static bool mach0_init_ppc_thread_state64(RzBuffer *b, ut64 *offset, struct ppc_thread_state64 *ts, bool big_endian) {
+	// srr0, srr1 and r0-r31 are 64 bits wide and stored contiguously
+	const size_t n_gpr = (rz_offsetof(struct ppc_thread_state64, cr) / sizeof(ut64));
+	return mach0_read_ut64_array_offset(b, offset, &ts->srr0, n_gpr, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ts->cr, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->xer, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->lr, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->ctr, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ts->vrsave, big_endian);
+}
+
+static bool mach0_init_arm_thread_state32(RzBuffer *b, ut64 *offset, struct arm_thread_state32 *ts, bool big_endian) {
+	// all the registers are 32 bits wide
+	return mach0_read_ut32_array_offset(b, offset, (ut32 *)ts, sizeof(*ts) / sizeof(ut32), big_endian);
+}
+
+static bool mach0_init_arm_thread_state64(RzBuffer *b, ut64 *offset, struct arm_thread_state64 *ts, bool big_endian) {
+	return mach0_read_ut64_array_offset(b, offset, ts->x, RZ_ARRAY_SIZE(ts->x), big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->fp, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->lr, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->sp, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->pc, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ts->cpsr, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ts->flags, big_endian);
+}
+
+static bool mach0_init_mc680x0_thread_state(RzBuffer *b, ut64 *offset, struct mc680x0_thread_state *ts, bool big_endian) {
+	return mach0_read_ut32_array_offset(b, offset, ts->d, RZ_ARRAY_SIZE(ts->d), big_endian) &&
+		mach0_read_ut32_array_offset(b, offset, ts->a, RZ_ARRAY_SIZE(ts->a), big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ts->pc, big_endian) &&
+		rz_buf_read8_offset(b, offset, &ts->ccr);
+}
+
+static bool mach0_init_sparc_thread_state64(RzBuffer *b, ut64 *offset, struct sparc_thread_state64 *ts, bool big_endian) {
+	return mach0_read_ut64_array_offset(b, offset, ts->g, RZ_ARRAY_SIZE(ts->g), big_endian) &&
+		mach0_read_ut64_array_offset(b, offset, ts->o, RZ_ARRAY_SIZE(ts->o), big_endian) &&
+		mach0_read_ut64_array_offset(b, offset, ts->l, RZ_ARRAY_SIZE(ts->l), big_endian) &&
+		mach0_read_ut64_array_offset(b, offset, ts->i, RZ_ARRAY_SIZE(ts->i), big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->tstate, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->tpc, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->tnpc, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ts->y, big_endian);
+}
+
+static bool mach0_init_dylib_command(RzBuffer *b, ut64 *offset, struct dylib_command *dl, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &dl->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dl->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dl->dylib.name, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dl->dylib.timestamp, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dl->dylib.current_version, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dl->dylib.compatibility_version, big_endian);
+}
+
+static bool mach0_init_dylinker_command(RzBuffer *b, ut64 *offset, struct dylinker_command *dy, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &dy->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &dy->name, big_endian);
+}
+
+static bool mach0_init_uuid_command(RzBuffer *b, ut64 *offset, struct uuid_command *uc, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &uc->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &uc->cmdsize, big_endian) &&
+		rz_buf_read_offset(b, offset, uc->uuid, sizeof(uc->uuid));
+}
+
+static bool mach0_init_rpath_command(RzBuffer *b, ut64 *offset, struct rpath_command *rc, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &rc->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &rc->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &rc->path, big_endian);
+}
+
+static bool mach0_init_encryption_info_command(RzBuffer *b, ut64 *offset, struct encryption_info_command *eic, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &eic->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &eic->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &eic->cryptoff, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &eic->cryptsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &eic->cryptid, big_endian);
+}
+
+static bool mach0_init_entry_point_command(RzBuffer *b, ut64 *offset, struct entry_point_command *ep, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &ep->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &ep->cmdsize, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ep->entryoff, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &ep->stacksize, big_endian);
+}
+
+static bool mach0_init_dyld_info_command(RzBuffer *b, ut64 *offset, struct dyld_info_command *di, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &di->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->rebase_off, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->rebase_size, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->bind_off, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->bind_size, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->weak_bind_off, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->weak_bind_size, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->lazy_bind_off, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->lazy_bind_size, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->export_off, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &di->export_size, big_endian);
+}
+
+static bool mach0_init_version_min_command(RzBuffer *b, ut64 *offset, struct version_min_command *vm, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &vm->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &vm->cmdsize, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &vm->version, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &vm->sdk, big_endian);
+}
+
+static bool mach0_init_source_version_command(RzBuffer *b, ut64 *offset, struct source_version_command *sv, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &sv->cmd, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, &sv->cmdsize, big_endian) &&
+		rz_buf_read_ble64_offset(b, offset, &sv->version, big_endian);
+}
+
+static bool mach0_init_build_version_command(RzBuffer *b, ut64 *offset, struct load_command *lc, ut32 *platform, ut32 *minos, ut32 *sdk, ut32 *ntools, bool big_endian) {
+	return mach0_init_load_command(b, offset, lc, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, platform, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, minos, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, sdk, big_endian) &&
+		rz_buf_read_ble32_offset(b, offset, ntools, big_endian);
+}
+
+static bool mach0_init_data_in_code_entry(RzBuffer *b, ut64 *offset, struct data_in_code_entry *dice, bool big_endian) {
+	return rz_buf_read_ble32_offset(b, offset, &dice->offset, big_endian) &&
+		rz_buf_read_ble16_offset(b, offset, &dice->length, big_endian) &&
+		rz_buf_read_ble16_offset(b, offset, &dice->kind, big_endian);
+}
+
+/**
+ * \brief Detects the endianness of the binary by checking the magic at \p offset
+ */
+static bool mach0_parse_magic(RzBuffer *b, ut64 offset, bool *big_endian) {
+	ut32 magic = 0;
+	for (int i = 0; i < 2; ++i) {
+		ut64 cursor = offset;
+		bool is_be = i == 1;
+		if (!rz_buf_read_ble32_offset(b, &cursor, &magic, is_be)) {
+			return false;
+		}
+		switch (magic) {
+		case MH_MAGIC:
+		case MH_MAGIC_64:
+		case FAT_MAGIC:
+			*big_endian = is_be;
+			return true;
+		default:
+			break;
+		}
+	}
+	return false;
+}
+
+static bool init_hdr(struct MACH0_(obj_t) * bin) {
+	if (!mach0_parse_magic(bin->b, bin->options.header_at, &bin->big_endian)) {
 		return false; // object files are magic == 0, but body is different :?
 	}
-	len = rz_buf_read_at(bin->b, 0 + bin->options.header_at, machohdrbytes, sizeof(machohdrbytes));
-	if (len != sizeof(machohdrbytes)) {
+	ut64 offset = bin->options.header_at;
+	if (!mach0_init_mach_header(bin->b, &offset, &bin->hdr, bin->big_endian)) {
 		bprintf("Error: read (hdr)\n");
 		return false;
 	}
-	bin->hdr.magic = rz_read_ble(&machohdrbytes[0], bin->big_endian, 32);
-	bin->hdr.cputype = rz_read_ble(&machohdrbytes[4], bin->big_endian, 32);
-	bin->hdr.cpusubtype = rz_read_ble(&machohdrbytes[8], bin->big_endian, 32);
-	bin->hdr.filetype = rz_read_ble(&machohdrbytes[12], bin->big_endian, 32);
-	bin->hdr.ncmds = rz_read_ble(&machohdrbytes[16], bin->big_endian, 32);
-	bin->hdr.sizeofcmds = rz_read_ble(&machohdrbytes[20], bin->big_endian, 32);
-	bin->hdr.flags = rz_read_ble(&machohdrbytes[24], bin->big_endian, 32);
-#if RZ_BIN_MACH064
-	bin->hdr.reserved = rz_read_ble(&machohdrbytes[28], bin->big_endian, 32);
-#endif
 	init_sdb_formats(bin);
 	sdb_num_set(bin->kv, "mach0_header.offset", 0); // wat about fatmach0?
 	return true;
@@ -249,10 +649,8 @@ static bool is_pac_section(const char *name, size_t size) {
 }
 
 static bool parse_segments(struct MACH0_(obj_t) * bin, ut64 off) {
-	size_t i, j, k, sect, len;
+	size_t j, k, sect;
 	ut32 size_sects;
-	ut8 segcom[sizeof(struct MACH0_(segment_command))] = { 0 };
-	ut8 sec[sizeof(struct MACH0_(section))] = { 0 };
 	char tmpbuf[128];
 
 	if (!UT32_MUL(&size_sects, bin->nsegs, sizeof(struct MACH0_(segment_command)))) {
@@ -264,49 +662,18 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, ut64 off) {
 	if (off > bin->size || off + sizeof(struct MACH0_(segment_command)) > bin->size) {
 		return false;
 	}
-	if (!(bin->segs = realloc(bin->segs, bin->nsegs * sizeof(struct MACH0_(segment_command))))) {
+	struct MACH0_(segment_command) *segs = realloc(bin->segs, bin->nsegs * sizeof(struct MACH0_(segment_command)));
+	if (!segs) {
 		perror("realloc (seg)");
 		return false;
 	}
+	bin->segs = segs;
 	j = bin->nsegs - 1;
-	len = rz_buf_read_at(bin->b, off, segcom, sizeof(struct MACH0_(segment_command)));
-	if (len != sizeof(struct MACH0_(segment_command))) {
+	ut64 offset = off;
+	if (!mach0_init_segment_command(bin->b, &offset, &bin->segs[j], bin->big_endian)) {
 		bprintf("Error: read (seg)\n");
 		return false;
 	}
-	i = 0;
-	bin->segs[j].cmd = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].cmdsize = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	memcpy(&bin->segs[j].segname, &segcom[i], 16);
-	i += 16;
-#if RZ_BIN_MACH064
-	bin->segs[j].vmaddr = rz_read_ble64(&segcom[i], bin->big_endian);
-	i += sizeof(ut64);
-	bin->segs[j].vmsize = rz_read_ble64(&segcom[i], bin->big_endian);
-	i += sizeof(ut64);
-	bin->segs[j].fileoff = rz_read_ble64(&segcom[i], bin->big_endian);
-	i += sizeof(ut64);
-	bin->segs[j].filesize = rz_read_ble64(&segcom[i], bin->big_endian);
-	i += sizeof(ut64);
-#else
-	bin->segs[j].vmaddr = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].vmsize = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].fileoff = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].filesize = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-#endif
-	bin->segs[j].maxprot = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].initprot = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].nsects = rz_read_ble32(&segcom[i], bin->big_endian);
-	i += sizeof(ut32);
-	bin->segs[j].flags = rz_read_ble32(&segcom[i], bin->big_endian);
 
 #if RZ_BIN_MACH064
 	sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_segment64_%zu.offset", j), off);
@@ -350,66 +717,33 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, ut64 off) {
 			return false;
 		}
 
-		if (!(bin->sects = realloc(bin->sects, bin->nsects * sizeof(struct MACH0_(section))))) {
+		struct MACH0_(section) *sects = realloc(bin->sects, bin->nsects * sizeof(struct MACH0_(section)));
+		if (!sects) {
 			perror("realloc (sects)");
 			bin->nsects = sect;
 			return false;
 		}
+		bin->sects = sects;
 
 		for (k = sect, j = 0; k < bin->nsects; k++, j++) {
-			ut64 offset = off + sizeof(struct MACH0_(segment_command)) + j * sizeof(struct MACH0_(section));
-			len = rz_buf_read_at(bin->b, offset, sec, sizeof(struct MACH0_(section)));
-			if (len != sizeof(struct MACH0_(section))) {
+			ut64 section_offset = off + sizeof(struct MACH0_(segment_command)) + j * sizeof(struct MACH0_(section));
+			offset = section_offset;
+			if (!mach0_init_section(bin->b, &offset, &bin->sects[k], bin->big_endian)) {
 				bprintf("Error: read (sects)\n");
 				bin->nsects = sect;
 				return false;
 			}
-
-			i = 0;
-			memcpy(&bin->sects[k].sectname, &sec[i], 16);
-			i += 16;
-			memcpy(&bin->sects[k].segname, &sec[i], 16);
-			i += 16;
 
 			if (is_pac_section(bin->sects[k].sectname, 16) ||
 				is_pac_section(bin->sects[k].segname, 16)) {
 				bin->has_pac_sections = true;
 			}
 
-			sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_section_%.16s_%.16s.offset", bin->sects[k].segname, bin->sects[k].sectname), offset);
+			sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_section_%.16s_%.16s.offset", bin->sects[k].segname, bin->sects[k].sectname), section_offset);
 #if RZ_BIN_MACH064
 			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_section_%.16s_%.16s.format", bin->sects[k].segname, bin->sects[k].sectname), "mach0_section64");
 #else
 			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_section_%.16s_%.16s.format", bin->sects[k].segname, bin->sects[k].sectname), "mach0_section");
-#endif
-
-#if RZ_BIN_MACH064
-			bin->sects[k].addr = rz_read_ble64(&sec[i], bin->big_endian);
-			i += sizeof(ut64);
-			bin->sects[k].size = rz_read_ble64(&sec[i], bin->big_endian);
-			i += sizeof(ut64);
-#else
-			bin->sects[k].addr = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].size = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-#endif
-			bin->sects[k].offset = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].align = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].reloff = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].nreloc = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].flags = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].reserved1 = rz_read_ble32(&sec[i], bin->big_endian);
-			i += sizeof(ut32);
-			bin->sects[k].reserved2 = rz_read_ble32(&sec[i], bin->big_endian);
-#if RZ_BIN_MACH064
-			i += sizeof(ut32);
-			bin->sects[k].reserved3 = rz_read_ble32(&sec[i], bin->big_endian);
 #endif
 		}
 	}
@@ -420,28 +754,22 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, ut64 off) {
 	error_message = x; \
 	goto error;
 static bool parse_symtab(struct MACH0_(obj_t) * mo, ut64 off) {
-	struct symtab_command st;
+	struct symtab_command st = { 0 };
 	ut32 size_sym;
 	size_t i;
 	const char *error_message = "";
-	ut8 symt[sizeof(struct symtab_command)] = { 0 };
-	ut8 nlst[sizeof(struct MACH0_(nlist))] = { 0 };
 	const bool be = mo->big_endian;
 
 	if (off > (ut64)mo->size || off + sizeof(struct symtab_command) > (ut64)mo->size) {
 		return false;
 	}
-	int len = rz_buf_read_at(mo->b, off, symt, sizeof(struct symtab_command));
-	if (len != sizeof(struct symtab_command)) {
+	ut64 offset = off;
+	if (!mach0_init_symtab_command(mo->b, &offset, &st, be)) {
 		Eprintf("Error: read (symtab)\n");
 		return false;
 	}
-	st.cmd = rz_read_ble32(symt, be);
-	st.cmdsize = rz_read_ble32(symt + 4, be);
-	st.symoff = rz_read_ble32(symt + 8, be) + mo->options.symbols_off;
-	st.nsyms = rz_read_ble32(symt + 12, be);
-	st.stroff = rz_read_ble32(symt + 16, be) + mo->options.symbols_off;
-	st.strsize = rz_read_ble32(symt + 20, be);
+	st.symoff += mo->options.symbols_off;
+	st.stroff += mo->options.symbols_off;
 
 	mo->symtab = NULL;
 	mo->nsymtab = 0;
@@ -463,29 +791,18 @@ static bool parse_symtab(struct MACH0_(obj_t) * mo, ut64 off) {
 			Error("symoff is out of bounds");
 		}
 		mo->symstrlen = st.strsize;
-		len = rz_buf_read_at(mo->b, st.stroff, (ut8 *)mo->symstr, st.strsize);
-		if (len != st.strsize) {
+		offset = st.stroff;
+		if (!rz_buf_read_offset(mo->b, &offset, mo->symstr, st.strsize)) {
 			Error("Error: read (symstr)");
 		}
 		if (!(mo->symtab = calloc(mo->nsymtab, sizeof(struct MACH0_(nlist))))) {
 			goto error;
 		}
+		offset = st.symoff;
 		for (i = 0; i < mo->nsymtab; i++) {
-			ut64 at = st.symoff + (i * sizeof(struct MACH0_(nlist)));
-			len = rz_buf_read_at(mo->b, at, nlst, sizeof(struct MACH0_(nlist)));
-			if (len != sizeof(struct MACH0_(nlist))) {
+			if (!mach0_init_nlist(mo->b, &offset, &mo->symtab[i], be)) {
 				Error("read (nlist)");
 			}
-			// XXX not very safe what if is n_un.n_name instead?
-			mo->symtab[i].n_strx = rz_read_ble32(nlst, be);
-			mo->symtab[i].n_type = rz_read_ble8(nlst + 4);
-			mo->symtab[i].n_sect = rz_read_ble8(nlst + 5);
-			mo->symtab[i].n_desc = rz_read_ble16(nlst + 6, be);
-#if RZ_BIN_MACH064
-			mo->symtab[i].n_value = rz_read_ble64(&nlst[8], be);
-#else
-			mo->symtab[i].n_value = rz_read_ble32(&nlst[8], be);
-#endif
 		}
 	}
 	return true;
@@ -497,43 +814,18 @@ error:
 }
 
 static bool parse_dysymtab(struct MACH0_(obj_t) * bin, ut64 off) {
-	size_t len, i;
+	size_t i;
 	ut32 size_tab;
-	ut8 dysym[sizeof(struct dysymtab_command)] = { 0 };
-	ut8 dytoc[sizeof(struct dylib_table_of_contents)] = { 0 };
-	ut8 dymod[sizeof(struct MACH0_(dylib_module))] = { 0 };
-	ut8 idsyms[sizeof(ut32)] = { 0 };
 
 	if (off > bin->size || off + sizeof(struct dysymtab_command) > bin->size) {
 		return false;
 	}
 
-	len = rz_buf_read_at(bin->b, off, dysym, sizeof(struct dysymtab_command));
-	if (len != sizeof(struct dysymtab_command)) {
+	ut64 offset = off;
+	if (!mach0_init_dysymtab_command(bin->b, &offset, &bin->dysymtab, bin->big_endian)) {
 		bprintf("Error: read (dysymtab)\n");
 		return false;
 	}
-
-	bin->dysymtab.cmd = rz_read_ble32(&dysym[0], bin->big_endian);
-	bin->dysymtab.cmdsize = rz_read_ble32(&dysym[4], bin->big_endian);
-	bin->dysymtab.ilocalsym = rz_read_ble32(&dysym[8], bin->big_endian);
-	bin->dysymtab.nlocalsym = rz_read_ble32(&dysym[12], bin->big_endian);
-	bin->dysymtab.iextdefsym = rz_read_ble32(&dysym[16], bin->big_endian);
-	bin->dysymtab.nextdefsym = rz_read_ble32(&dysym[20], bin->big_endian);
-	bin->dysymtab.iundefsym = rz_read_ble32(&dysym[24], bin->big_endian);
-	bin->dysymtab.nundefsym = rz_read_ble32(&dysym[28], bin->big_endian);
-	bin->dysymtab.tocoff = rz_read_ble32(&dysym[32], bin->big_endian);
-	bin->dysymtab.ntoc = rz_read_ble32(&dysym[36], bin->big_endian);
-	bin->dysymtab.modtaboff = rz_read_ble32(&dysym[40], bin->big_endian);
-	bin->dysymtab.nmodtab = rz_read_ble32(&dysym[44], bin->big_endian);
-	bin->dysymtab.extrefsymoff = rz_read_ble32(&dysym[48], bin->big_endian);
-	bin->dysymtab.nextrefsyms = rz_read_ble32(&dysym[52], bin->big_endian);
-	bin->dysymtab.indirectsymoff = rz_read_ble32(&dysym[56], bin->big_endian);
-	bin->dysymtab.nindirectsyms = rz_read_ble32(&dysym[60], bin->big_endian);
-	bin->dysymtab.extreloff = rz_read_ble32(&dysym[64], bin->big_endian);
-	bin->dysymtab.nextrel = rz_read_ble32(&dysym[68], bin->big_endian);
-	bin->dysymtab.locreloff = rz_read_ble32(&dysym[72], bin->big_endian);
-	bin->dysymtab.nlocrel = rz_read_ble32(&dysym[76], bin->big_endian);
 
 	bin->ntoc = bin->dysymtab.ntoc;
 	if (bin->ntoc > 0) {
@@ -553,16 +845,13 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, ut64 off) {
 			RZ_FREE(bin->toc);
 			return false;
 		}
+		offset = bin->dysymtab.tocoff;
 		for (i = 0; i < bin->ntoc; i++) {
-			len = rz_buf_read_at(bin->b, bin->dysymtab.tocoff + i * sizeof(struct dylib_table_of_contents),
-				dytoc, sizeof(struct dylib_table_of_contents));
-			if (len != sizeof(struct dylib_table_of_contents)) {
+			if (!mach0_init_dylib_table_of_contents(bin->b, &offset, &bin->toc[i], bin->big_endian)) {
 				bprintf("Error: read (toc)\n");
 				RZ_FREE(bin->toc);
 				return false;
 			}
-			bin->toc[i].symbol_index = rz_read_ble32(&dytoc[0], bin->big_endian);
-			bin->toc[i].module_index = rz_read_ble32(&dytoc[4], bin->big_endian);
 		}
 	}
 	bin->nmodtab = bin->dysymtab.nmodtab;
@@ -584,33 +873,13 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, ut64 off) {
 			RZ_FREE(bin->modtab);
 			return false;
 		}
+		offset = bin->dysymtab.modtaboff;
 		for (i = 0; i < bin->nmodtab; i++) {
-			len = rz_buf_read_at(bin->b, bin->dysymtab.modtaboff + i * sizeof(struct MACH0_(dylib_module)),
-				dymod, sizeof(struct MACH0_(dylib_module)));
-			if (len == -1) {
+			if (!mach0_init_dylib_module(bin->b, &offset, &bin->modtab[i], bin->big_endian)) {
 				bprintf("Error: read (modtab)\n");
 				RZ_FREE(bin->modtab);
 				return false;
 			}
-
-			bin->modtab[i].module_name = rz_read_ble32(&dymod[0], bin->big_endian);
-			bin->modtab[i].iextdefsym = rz_read_ble32(&dymod[4], bin->big_endian);
-			bin->modtab[i].nextdefsym = rz_read_ble32(&dymod[8], bin->big_endian);
-			bin->modtab[i].irefsym = rz_read_ble32(&dymod[12], bin->big_endian);
-			bin->modtab[i].nrefsym = rz_read_ble32(&dymod[16], bin->big_endian);
-			bin->modtab[i].ilocalsym = rz_read_ble32(&dymod[20], bin->big_endian);
-			bin->modtab[i].nlocalsym = rz_read_ble32(&dymod[24], bin->big_endian);
-			bin->modtab[i].iextrel = rz_read_ble32(&dymod[28], bin->big_endian);
-			bin->modtab[i].nextrel = rz_read_ble32(&dymod[32], bin->big_endian);
-			bin->modtab[i].iinit_iterm = rz_read_ble32(&dymod[36], bin->big_endian);
-			bin->modtab[i].ninit_nterm = rz_read_ble32(&dymod[40], bin->big_endian);
-#if RZ_BIN_MACH064
-			bin->modtab[i].objc_module_info_size = rz_read_ble32(&dymod[44], bin->big_endian);
-			bin->modtab[i].objc_module_info_addr = rz_read_ble64(&dymod[48], bin->big_endian);
-#else
-			bin->modtab[i].objc_module_info_addr = rz_read_ble32(&dymod[44], bin->big_endian);
-			bin->modtab[i].objc_module_info_size = rz_read_ble32(&dymod[48], bin->big_endian);
-#endif
 		}
 	}
 	bin->nindirectsyms = bin->dysymtab.nindirectsyms;
@@ -632,14 +901,11 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, ut64 off) {
 			RZ_FREE(bin->indirectsyms);
 			return false;
 		}
-		for (i = 0; i < bin->nindirectsyms; i++) {
-			len = rz_buf_read_at(bin->b, bin->dysymtab.indirectsymoff + i * sizeof(ut32), idsyms, 4);
-			if (len == -1) {
-				bprintf("Error: read (indirect syms)\n");
-				RZ_FREE(bin->indirectsyms);
-				return false;
-			}
-			bin->indirectsyms[i] = rz_read_ble32(&idsyms[0], bin->big_endian);
+		offset = bin->dysymtab.indirectsymoff;
+		if (!mach0_read_ut32_array_offset(bin->b, &offset, bin->indirectsyms, bin->nindirectsyms, bin->big_endian)) {
+			bprintf("Error: read (indirect syms)\n");
+			RZ_FREE(bin->indirectsyms);
+			return false;
 		}
 	}
 	/* TODO extrefsyms, extrel, locrel */
@@ -653,54 +919,28 @@ static char *readString(ut8 *p, int off, int len) {
 	return rz_str_ndup((const char *)p + off, len - off);
 }
 
-static void parseCodeDirectory(struct MACH0_(obj_t) * mo, RzBuffer *b, int offset, int datasize) {
-	typedef struct __CodeDirectory {
-		uint32_t magic; /* magic number (CSMAGIC_CODEDIRECTORY) */
-		uint32_t length; /* total length of CodeDirectory blob */
-		uint32_t version; /* compatibility version */
-		uint32_t flags; /* setup and mode flags */
-		uint32_t hashOffset; /* offset of hash slot element at index zero */
-		uint32_t identOffset; /* offset of identifier string */
-		uint32_t nSpecialSlots; /* number of special hash slots */
-		uint32_t nCodeSlots; /* number of ordinary (code) hash slots */
-		uint32_t codeLimit; /* limit to main image signature range */
-		uint8_t hashSize; /* size of each hash in bytes */
-		uint8_t hashType; /* type of hash (cdHashType* constants) */
-		uint8_t platform; /* unused (must be zero) */
-		uint8_t pageSize; /* log2(page size in bytes); 0 => infinite */
-		uint32_t spare2; /* unused (must be zero) */
-		/* followed by dynamic content as located by offset fields above */
-		uint32_t scatterOffset;
-		uint32_t teamIDOffset;
-		uint32_t spare3;
-		ut64 codeLimit64;
-		ut64 execSegBase;
-		ut64 execSegLimit;
-		ut64 execSegFlags;
-	} CS_CodeDirectory;
-	ut64 off = offset;
-	int psize = datasize;
-	ut8 *p = calloc(1, psize);
+static void parseCodeDirectory(struct MACH0_(obj_t) * mo, RzBuffer *b, ut64 off, ut32 datasize) {
+	CSCodeDirectory cscd = { 0 };
+	ut64 offset = off;
+	eprintf("Offset: 0x%08" PFMT64x "\n", off);
+	if (!mach0_init_code_directory(b, &offset, &cscd)) {
+		eprintf("Invalid code directory\n");
+		return;
+	}
+
+	// raw blob, used to access the identity strings and the hashes
+	ut64 buf_size = rz_buf_size(b);
+	int psize = off < buf_size ? RZ_MIN(datasize, buf_size - off) : 0;
+	ut8 *p = calloc(1, psize + 1);
 	if (!p) {
 		return;
 	}
-	eprintf("Offset: 0x%08" PFMT64x "\n", off);
-	rz_buf_read_at(b, off, p, datasize);
-	CS_CodeDirectory cscd = { 0 };
-#define READFIELD(x)  cscd.x = rz_read_ble32(p + rz_offsetof(CS_CodeDirectory, x), 1)
-#define READFIELD8(x) cscd.x = p[rz_offsetof(CS_CodeDirectory, x)]
-	READFIELD(length);
-	READFIELD(version);
-	READFIELD(flags);
-	READFIELD(hashOffset);
-	READFIELD(identOffset);
-	READFIELD(nSpecialSlots);
-	READFIELD(nCodeSlots);
-	READFIELD(hashSize);
-	READFIELD(teamIDOffset);
-	READFIELD8(hashType);
-	READFIELD(pageSize);
-	READFIELD(codeLimit);
+	offset = off;
+	if (!rz_buf_read_offset(b, &offset, p, psize)) {
+		free(p);
+		return;
+	}
+
 	eprintf("Version: %x\n", cscd.version);
 	eprintf("Flags: %x\n", cscd.flags);
 	eprintf("Length: %d\n", cscd.length);
@@ -732,54 +972,58 @@ static void parseCodeDirectory(struct MACH0_(obj_t) * mo, RzBuffer *b, int offse
 	RzHashSize digest_size = 0;
 	ut8 *digest = NULL;
 
-	int fofsz = cscd.length;
+	ut32 fofsz = cscd.length;
 	ut8 *fofbuf = calloc(fofsz, 1);
 	if (fofbuf) {
-		int i;
-		if (rz_buf_read_at(b, off, fofbuf, fofsz) != fofsz) {
+		offset = off;
+		if (!rz_buf_read_offset(b, &offset, fofbuf, fofsz)) {
 			eprintf("Invalid cdhash offset/length values\n");
+			free(fofbuf);
 			goto parseCodeDirectory_end;
 		}
 
 		digest = rz_hash_cfg_calculate_small_block(mo->hash, digest_algo, fofbuf, fofsz, &digest_size);
+		free(fofbuf);
 		if (!digest) {
 			goto parseCodeDirectory_end;
 		}
 
 		eprintf("ph %s @ 0x%" PFMT64x "!%d\n", digest_algo, off, fofsz);
 		eprintf("ComputedCDHash: ");
-		for (i = 0; i < digest_size; i++) {
+		for (ut32 i = 0; i < digest_size; i++) {
 			eprintf("%02x", digest[i]);
 		}
 		eprintf("\n");
 		RZ_FREE(digest);
-		free(fofbuf);
 	}
 	// show and check the rest of hashes
-	ut8 *hash = p + cscd.hashOffset;
-	int j = 0;
-	int k = 0;
 	eprintf("Hashed region: 0x%08" PFMT64x " - 0x%08" PFMT64x "\n", (ut64)0, (ut64)cscd.codeLimit);
-	for (j = 0; j < cscd.nCodeSlots; j++) {
-		int fof = 4096 * j;
-		int idx = j * digest_size;
-		eprintf("0x%08" PFMT64x "  ", off + cscd.hashOffset + idx);
-		for (k = 0; k < digest_size; k++) {
-			eprintf("%02x", hash[idx + k]);
+	for (ut32 j = 0; j < cscd.nCodeSlots; j++) {
+		ut64 fof = 4096 * (ut64)j;
+		ut64 idx = cscd.hashOffset + (ut64)j * digest_size;
+		if (!digest_size || fof >= cscd.codeLimit || idx + digest_size > psize) {
+			break;
 		}
-		ut8 fofbuf[4096];
-		int fofsz = RZ_MIN(sizeof(fofbuf), cscd.codeLimit - fof);
-		rz_buf_read_at(b, fof, fofbuf, sizeof(fofbuf));
+		ut8 *hash = p + idx;
+		eprintf("0x%08" PFMT64x "  ", off + idx);
+		for (ut32 k = 0; k < digest_size; k++) {
+			eprintf("%02x", hash[k]);
+		}
+		ut8 page[4096];
+		ut32 page_size = RZ_MIN(sizeof(page), cscd.codeLimit - fof);
+		offset = fof;
+		if (!rz_buf_read_offset(b, &offset, page, page_size)) {
+			break;
+		}
 
-		digest = rz_hash_cfg_calculate_small_block(mo->hash, digest_algo, fofbuf, fofsz, &digest_size);
+		digest = rz_hash_cfg_calculate_small_block(mo->hash, digest_algo, page, page_size, &digest_size);
 		if (!digest) {
-			goto parseCodeDirectory_end;
+			break;
 		}
 
-		if (memcmp(hash + idx, digest, digest_size)) {
+		if (memcmp(hash, digest, digest_size)) {
 			eprintf("  wx ");
-			int i;
-			for (i = 0; i < digest_size; i++) {
+			for (ut32 i = 0; i < digest_size; i++) {
 				eprintf("%02x", digest[i]);
 			}
 		} else {
@@ -793,38 +1037,34 @@ parseCodeDirectory_end:
 	free(p);
 }
 
+static void set_signature(struct MACH0_(obj_t) * bin, const char *message) {
+	free(bin->signature);
+	bin->signature = (ut8 *)rz_str_dup(message);
+}
+
 // parse the Load Command
 static bool parse_signature(struct MACH0_(obj_t) * bin, ut64 off) {
-	int i, len;
-	ut32 data;
-	bin->signature = NULL;
 	struct linkedit_data_command link = { 0 };
-	ut8 lit[sizeof(struct linkedit_data_command)] = { 0 };
-	struct blob_index_t idx = { 0 };
 	struct super_blob_t super = { { 0 } };
+	bin->signature = NULL;
 
 	if (off > bin->size || off + sizeof(struct linkedit_data_command) > bin->size) {
 		return false;
 	}
-	len = rz_buf_read_at(bin->b, off, lit, sizeof(struct linkedit_data_command));
-	if (len != sizeof(struct linkedit_data_command)) {
+	ut64 offset = off;
+	if (!mach0_init_linkedit_data_command(bin->b, &offset, &link, bin->big_endian)) {
 		bprintf("Failed to get data while parsing LC_CODE_SIGNATURE command\n");
 		return false;
 	}
-	link.cmd = rz_read_ble32(&lit[0], bin->big_endian);
-	link.cmdsize = rz_read_ble32(&lit[4], bin->big_endian);
-	link.dataoff = rz_read_ble32(&lit[8], bin->big_endian);
-	link.datasize = rz_read_ble32(&lit[12], bin->big_endian);
 
-	data = link.dataoff;
+	ut64 data = link.dataoff;
 	if (data > bin->size || data + sizeof(struct super_blob_t) > bin->size) {
-		bin->signature = (ut8 *)rz_str_dup("Malformed entitlement");
+		set_signature(bin, "Malformed entitlement");
 		return true;
 	}
 
-	if (!rz_buf_read_ble32_at(bin->b, data, &super.blob.magic, mach0_endian) ||
-		!rz_buf_read_ble32_at(bin->b, data + 4, &super.blob.length, mach0_endian) ||
-		!rz_buf_read_ble32_at(bin->b, data + 8, &super.count, mach0_endian)) {
+	offset = data;
+	if (!mach0_init_super_blob(bin->b, &offset, &super)) {
 		return false;
 	}
 
@@ -839,50 +1079,51 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, ut64 off) {
 	// then do this:
 	// $ openssl asn1parse -inform der -in a|less
 	// $ openssl pkcs7 -inform DER -print_certs -text -in a
-	for (i = 0; i < super.count; i++) {
+	for (ut32 i = 0; i < super.count; i++) {
 		if (data + i > bin->size) {
-			bin->signature = (ut8 *)rz_str_dup("Malformed entitlement");
+			set_signature(bin, "Malformed entitlement");
 			break;
 		}
-		struct blob_index_t bi;
-		if (rz_buf_read_at(bin->b, data + 12 + (i * sizeof(struct blob_index_t)),
-			    (ut8 *)&bi, sizeof(struct blob_index_t)) < sizeof(struct blob_index_t)) {
+		struct blob_index_t idx = { 0 };
+		offset = data + sizeof(struct super_blob_t) + (i * sizeof(struct blob_index_t));
+		if (!mach0_init_blob_index(bin->b, &offset, &idx)) {
 			break;
 		}
-		idx.type = rz_read_ble32(&bi.type, mach0_endian);
-		idx.offset = rz_read_ble32(&bi.offset, mach0_endian);
 		switch (idx.type) {
-		case CSSLOT_ENTITLEMENTS:
-			if (true || isVerbose) {
-				ut64 off = data + idx.offset;
-				if (off > bin->size || off + sizeof(struct blob_t) > bin->size) {
-					bin->signature = (ut8 *)rz_str_dup("Malformed entitlement");
-					break;
-				}
-				struct blob_t entitlements = { 0 };
-				if (!rz_buf_read_ble32_at(bin->b, off, &entitlements.magic, mach0_endian) ||
-					!rz_buf_read_ble32_at(bin->b, off + 4, &entitlements.length, mach0_endian)) {
-					break;
-				}
-				len = entitlements.length - sizeof(struct blob_t);
-				if (len <= bin->size && len > 1) {
-					bin->signature = calloc(1, len + 1);
-					if (!bin->signature) {
+		case CSSLOT_ENTITLEMENTS: {
+			ut64 off = data + idx.offset;
+			if (off > bin->size || off + sizeof(struct blob_t) > bin->size) {
+				set_signature(bin, "Malformed entitlement");
+				break;
+			}
+			struct blob_t entitlements = { 0 };
+			offset = off;
+			if (!mach0_init_blob(bin->b, &offset, &entitlements)) {
+				break;
+			}
+			int len = entitlements.length - sizeof(struct blob_t);
+			if (len <= bin->size && len > 1) {
+				if (off + sizeof(struct blob_t) + len < rz_buf_size(bin->b)) {
+					ut8 *signature = calloc(1, len + 1);
+					if (!signature) {
 						break;
 					}
-					if (off + sizeof(struct blob_t) + len < rz_buf_size(bin->b)) {
-						rz_buf_read_at(bin->b, off + sizeof(struct blob_t), (ut8 *)bin->signature, len);
-						if (len >= 0) {
-							bin->signature[len] = '\0';
-						}
-					} else {
-						bin->signature = (ut8 *)rz_str_dup("Malformed entitlement");
+					// offset already points at the end of the blob header
+					if (!rz_buf_read_offset(bin->b, &offset, signature, len)) {
+						free(signature);
+						set_signature(bin, "Malformed entitlement");
+						break;
 					}
+					free(bin->signature);
+					bin->signature = signature;
 				} else {
-					bin->signature = (ut8 *)rz_str_dup("Malformed entitlement");
+					set_signature(bin, "Malformed entitlement");
 				}
+			} else {
+				set_signature(bin, "Malformed entitlement");
 			}
 			break;
+		}
 		case CSSLOT_CODEDIRECTORY:
 			if (isVerbose) {
 				parseCodeDirectory(bin, bin->b, data + idx.offset, link.datasize);
@@ -893,34 +1134,35 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, ut64 off) {
 			break;
 		case CSSLOT_CMS_SIGNATURE: // ASN1/DER certificate
 			if (isVerbose) {
-				ut8 header[8] = { 0 };
-				rz_buf_read_at(bin->b, data + idx.offset, header, sizeof(header));
-				ut32 length = RZ_MIN(UT16_MAX, rz_read_ble32(header + 4, 1));
-				ut8 *p = calloc(length, 1);
-				if (p) {
-					rz_buf_read_at(bin->b, data + idx.offset + 0, p, length);
-					ut32 *words = (ut32 *)p;
-					eprintf("Magic: %x\n", words[0]);
-					eprintf("wtf DUMP @%d!%d\n",
-						(int)data + idx.offset + 8, (int)length);
-					eprintf("openssl pkcs7 -print_certs -text -inform der -in DUMP\n");
-					eprintf("openssl asn1parse -offset %d -length %d -inform der -in /bin/ls\n",
-						(int)data + idx.offset + 8, (int)length);
-					eprintf("pFp@%d!%d\n",
-						(int)data + idx.offset + 8, (int)length);
-					free(p);
+				struct blob_t cms = { 0 };
+				offset = data + idx.offset;
+				if (!mach0_init_blob(bin->b, &offset, &cms)) {
+					break;
 				}
+				ut32 length = RZ_MIN(UT16_MAX, cms.length);
+				eprintf("Magic: %x\n", cms.magic);
+				eprintf("wtf DUMP @%d!%d\n",
+					(int)(data + idx.offset + 8), (int)length);
+				eprintf("openssl pkcs7 -print_certs -text -inform der -in DUMP\n");
+				eprintf("openssl asn1parse -offset %d -length %d -inform der -in /bin/ls\n",
+					(int)(data + idx.offset + 8), (int)length);
+				eprintf("pFp@%d!%d\n",
+					(int)(data + idx.offset + 8), (int)length);
 			}
 			break;
 		case CSSLOT_REQUIREMENTS: // 2
 		{
-			ut8 p[256];
-			rz_buf_read_at(bin->b, data + idx.offset + 16, p, sizeof(p));
-			p[sizeof(p) - 1] = 0;
-			ut32 slot_size = rz_read_ble32(p + 8, 1);
-			if (slot_size < sizeof(p)) {
-				ut32 ident_size = rz_read_ble32(p + 8, 1);
-				char *ident = rz_str_ndup((const char *)p + 28, ident_size);
+			// requirements blob followed by the identifier string
+			const ut64 requirements = data + idx.offset + 16;
+			const ut32 max_ident_len = 256 - 28 - 1;
+			ut32 slot_size = 0;
+			offset = requirements + 8;
+			if (!rz_buf_read_ble32_offset(bin->b, &offset, &slot_size, MACH0_CS_BIG_ENDIAN)) {
+				break;
+			}
+			if (slot_size < 256) {
+				offset = requirements + 28;
+				char *ident = mach0_read_string_offset(bin->b, &offset, RZ_MIN(slot_size, max_ident_len), false);
 				if (ident) {
 					sdb_set(bin->kv, "mach0.ident", ident);
 					free(ident);
@@ -947,30 +1189,25 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, ut64 off) {
 		}
 	}
 	if (!bin->signature) {
-		bin->signature = (ut8 *)rz_str_dup("No entitlement found");
+		set_signature(bin, "No entitlement found");
 	}
 	return true;
 }
 
 static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut64 off, bool is_first_thread) {
 	ut64 ptr_thread, pc = UT64_MAX, pc_offset = UT64_MAX;
-	ut32 flavor, count;
+	ut32 flavor = 0, count = 0;
 	ut8 *arw_ptr = NULL;
-	int arw_sz, len = 0;
-	ut8 thc[sizeof(struct thread_command)] = { 0 };
-	ut8 tmp[4];
+	int arw_sz = 0;
+	const bool be = bin->big_endian;
 
 	if (off > bin->size || off + sizeof(struct thread_command) > bin->size) {
 		return false;
 	}
 
-	len = rz_buf_read_at(bin->b, off, thc, 8);
-	if (len < 1) {
-		goto wrong_read;
-	}
-	bin->thread.cmd = rz_read_ble32(&thc[0], bin->big_endian);
-	bin->thread.cmdsize = rz_read_ble32(&thc[4], bin->big_endian);
-	if (!rz_buf_read_ble32_at(bin->b, off + sizeof(struct thread_command), &flavor, bin->big_endian)) {
+	ut64 offset = off;
+	if (!mach0_init_thread_command(bin->b, &offset, &bin->thread, be) ||
+		!rz_buf_read_ble32_offset(bin->b, &offset, &flavor, be)) {
 		goto wrong_read;
 	}
 
@@ -980,10 +1217,10 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 	}
 
 	// TODO: use count for checks
-	if (rz_buf_read_at(bin->b, off + sizeof(struct thread_command) + sizeof(flavor), tmp, 4) < 4) {
+	if (!rz_buf_read_ble32_offset(bin->b, &offset, &count, be)) {
 		goto wrong_read;
 	}
-	ptr_thread = off + sizeof(struct thread_command) + sizeof(flavor) + sizeof(count);
+	ptr_thread = offset;
 
 	if (ptr_thread > bin->size) {
 		return false;
@@ -997,8 +1234,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 			if (ptr_thread + sizeof(struct x86_thread_state32) > bin->size) {
 				return false;
 			}
-			if (rz_buf_fread_at(bin->b, ptr_thread,
-				    (ut8 *)&bin->thread_state.x86_32, "16i", 1) == -1) {
+			if (!mach0_init_x86_thread_state32(bin->b, &offset, &bin->thread_state.x86_32, be)) {
 				RZ_LOG_ERROR("read thread state x86_32\n");
 				return false;
 			}
@@ -1011,8 +1247,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 			if (ptr_thread + sizeof(struct x86_thread_state64) > bin->size) {
 				return false;
 			}
-			if (rz_buf_fread_at(bin->b, ptr_thread,
-				    (ut8 *)&bin->thread_state.x86_64, "32l", 1) == -1) {
+			if (!mach0_init_x86_thread_state64(bin->b, &offset, &bin->thread_state.x86_64, be)) {
 				RZ_LOG_ERROR("read thread state x86_64\n");
 				return false;
 			}
@@ -1029,8 +1264,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 			if (ptr_thread + sizeof(struct ppc_thread_state32) > bin->size) {
 				return false;
 			}
-			if (rz_buf_fread_at(bin->b, ptr_thread,
-				    (ut8 *)&bin->thread_state.ppc_32, bin->big_endian ? "40I" : "40i", 1) == -1) {
+			if (!mach0_init_ppc_thread_state32(bin->b, &offset, &bin->thread_state.ppc_32, be)) {
 				RZ_LOG_ERROR("read thread state ppc_32\n");
 				return false;
 			}
@@ -1042,8 +1276,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 			if (ptr_thread + sizeof(struct ppc_thread_state64) > bin->size) {
 				return false;
 			}
-			if (rz_buf_fread_at(bin->b, ptr_thread,
-				    (ut8 *)&bin->thread_state.ppc_64, bin->big_endian ? "34LI3LI" : "34li3li", 1) == -1) {
+			if (!mach0_init_ppc_thread_state64(bin->b, &offset, &bin->thread_state.ppc_64, be)) {
 				RZ_LOG_ERROR("read thread state ppc_64\n");
 				return false;
 			}
@@ -1057,8 +1290,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 		if (ptr_thread + sizeof(struct arm_thread_state32) > bin->size) {
 			return false;
 		}
-		if (rz_buf_fread_at(bin->b, ptr_thread,
-			    (ut8 *)&bin->thread_state.arm_32, bin->big_endian ? "17I" : "17i", 1) == -1) {
+		if (!mach0_init_arm_thread_state32(bin->b, &offset, &bin->thread_state.arm_32, be)) {
 			RZ_LOG_ERROR("read thread state arm\n");
 			return false;
 		}
@@ -1071,8 +1303,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 		if (ptr_thread + sizeof(struct arm_thread_state64) > bin->size) {
 			return false;
 		}
-		if (rz_buf_fread_at(bin->b, ptr_thread,
-			    (ut8 *)&bin->thread_state.arm_64, bin->big_endian ? "33L2I" : "33l2i", 1) == -1) {
+		if (!mach0_init_arm_thread_state64(bin->b, &offset, &bin->thread_state.arm_64, be)) {
 			RZ_LOG_ERROR("read thread state arm64\n");
 			return false;
 		}
@@ -1085,8 +1316,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 		if (ptr_thread + sizeof(struct mc680x0_thread_state) > bin->size) {
 			return false;
 		}
-		if (rz_buf_fread_at(bin->b, ptr_thread,
-			    (ut8 *)&bin->thread_state.mc680x0, bin->big_endian ? "17I1c" : "17i1c", 1) == -1) {
+		if (!mach0_init_mc680x0_thread_state(bin->b, &offset, &bin->thread_state.mc680x0, be)) {
 			RZ_LOG_ERROR("read thread state mc680x064\n");
 			return false;
 		}
@@ -1099,8 +1329,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, struct load_command *lc, ut6
 		if (ptr_thread + sizeof(struct sparc_thread_state64) > bin->size) {
 			return false;
 		}
-		if (rz_buf_fread_at(bin->b, ptr_thread,
-			    (ut8 *)&bin->thread_state.sparc_64, bin->big_endian ? "36L" : "36l", 1) == -1) {
+		if (!mach0_init_sparc_thread_state64(bin->b, &offset, &bin->thread_state.sparc_64, be)) {
 			RZ_LOG_ERROR("read thread state sparc64\n");
 			return false;
 		}
@@ -1142,24 +1371,19 @@ wrong_read:
 }
 
 static int parse_function_starts(struct MACH0_(obj_t) * bin, ut64 off) {
-	struct linkedit_data_command fc;
-	ut8 sfc[sizeof(struct linkedit_data_command)] = { 0 };
-	int len;
+	struct linkedit_data_command fc = { 0 };
 
 	if (off > bin->size || off + sizeof(struct linkedit_data_command) > bin->size) {
 		bprintf("Likely overflow while parsing"
 			" LC_FUNCTION_STARTS command\n");
 	}
 	bin->func_start = NULL;
-	len = rz_buf_read_at(bin->b, off, sfc, sizeof(struct linkedit_data_command));
-	if (len < 1) {
+	ut64 offset = off;
+	if (!mach0_init_linkedit_data_command(bin->b, &offset, &fc, bin->big_endian)) {
 		bprintf("Failed to get data while parsing"
 			" LC_FUNCTION_STARTS command\n");
+		return false;
 	}
-	fc.cmd = rz_read_ble32(&sfc[0], bin->big_endian);
-	fc.cmdsize = rz_read_ble32(&sfc[4], bin->big_endian);
-	fc.dataoff = rz_read_ble32(&sfc[8], bin->big_endian);
-	fc.datasize = rz_read_ble32(&sfc[12], bin->big_endian);
 
 	if ((int)fc.datasize > 0) {
 		ut8 *buf = calloc(1, fc.datasize + 1);
@@ -1174,8 +1398,8 @@ static int parse_function_starts(struct MACH0_(obj_t) * bin, ut64 off) {
 				"LC_FUNCTION_STARTS command\n");
 			return false;
 		}
-		len = rz_buf_read_at(bin->b, fc.dataoff, buf, fc.datasize);
-		if (len != fc.datasize) {
+		offset = fc.dataoff;
+		if (!rz_buf_read_offset(bin->b, &offset, buf, fc.datasize)) {
 			free(buf);
 			bprintf("Failed to get data while parsing"
 				" LC_FUNCTION_STARTS\n");
@@ -1190,14 +1414,13 @@ static int parse_function_starts(struct MACH0_(obj_t) * bin, ut64 off) {
 }
 
 static int parse_dylib(struct MACH0_(obj_t) * bin, ut64 off) {
-	struct dylib_command dl;
-	int lib, len;
-	ut8 sdl[sizeof(struct dylib_command)] = { 0 };
+	struct dylib_command dl = { 0 };
+	char tmpbuf[32];
 
 	if (off > bin->size || off + sizeof(struct dylib_command) > bin->size) {
 		return false;
 	}
-	lib = bin->nlibs - 1;
+	int lib = bin->nlibs - 1;
 
 	void *relibs = realloc(bin->libs, bin->nlibs * RZ_BIN_MACH0_STRING_LENGTH);
 	if (!relibs) {
@@ -1205,17 +1428,11 @@ static int parse_dylib(struct MACH0_(obj_t) * bin, ut64 off) {
 		return false;
 	}
 	bin->libs = relibs;
-	len = rz_buf_read_at(bin->b, off, sdl, sizeof(struct dylib_command));
-	if (len < 1) {
+	ut64 offset = off;
+	if (!mach0_init_dylib_command(bin->b, &offset, &dl, bin->big_endian)) {
 		bprintf("Error: read (dylib)\n");
 		return false;
 	}
-	dl.cmd = rz_read_ble32(&sdl[0], bin->big_endian);
-	dl.cmdsize = rz_read_ble32(&sdl[4], bin->big_endian);
-	dl.dylib.name = rz_read_ble32(&sdl[8], bin->big_endian);
-	dl.dylib.timestamp = rz_read_ble32(&sdl[12], bin->big_endian);
-	dl.dylib.current_version = rz_read_ble32(&sdl[16], bin->big_endian);
-	dl.dylib.compatibility_version = rz_read_ble32(&sdl[20], bin->big_endian);
 
 	if (off + dl.dylib.name > bin->size ||
 		off + dl.dylib.name + RZ_BIN_MACH0_STRING_LENGTH > bin->size) {
@@ -1223,13 +1440,13 @@ static int parse_dylib(struct MACH0_(obj_t) * bin, ut64 off) {
 	}
 
 	memset(bin->libs[lib], 0, RZ_BIN_MACH0_STRING_LENGTH);
-	len = rz_buf_read_at(bin->b, off + dl.dylib.name,
-		(ut8 *)bin->libs[lib], RZ_BIN_MACH0_STRING_LENGTH);
-	bin->libs[lib][RZ_BIN_MACH0_STRING_LENGTH - 1] = 0;
-	if (len < 1) {
+	offset = off + dl.dylib.name;
+	if (!rz_buf_read_offset(bin->b, &offset, (ut8 *)bin->libs[lib], RZ_BIN_MACH0_STRING_LENGTH)) {
 		bprintf("Error: read (dylib str)");
 		return false;
 	}
+	bin->libs[lib][RZ_BIN_MACH0_STRING_LENGTH - 1] = 0;
+	sdb_set(bin->kv, rz_strf(tmpbuf, "libs.%d.name", lib), bin->libs[lib]);
 	return true;
 }
 
@@ -1439,14 +1656,272 @@ static const char *cmd_to_pf_definition(ut32 cmd) {
 	return NULL;
 }
 
-static bool read_load_command(struct load_command *lc, RzBuffer *buf, ut64 base, bool big_endian) {
-	ut64 offset = base;
-	return rz_buf_read_ble32_offset(buf, &offset, &lc->cmd, big_endian) &&
-		rz_buf_read_ble32_offset(buf, &offset, &lc->cmdsize, big_endian);
+static void load_command_fini(void *element, RZ_UNUSED void *user) {
+	struct mach0_load_command_t *lc = element;
+	if (!lc->has_data) {
+		return;
+	}
+	switch (lc->cmd) {
+	case LC_BUILD_VERSION:
+		rz_vector_free(lc->build_version.tools);
+		break;
+	case LC_ID_DYLIB:
+	case LC_LOAD_DYLIB:
+	case LC_LOAD_WEAK_DYLIB:
+	case LC_REEXPORT_DYLIB:
+	case LC_LAZY_LOAD_DYLIB:
+	case LC_LOAD_UPWARD_DYLIB:
+		free(lc->dylib.name);
+		break;
+	case LC_LOAD_DYLINKER:
+	case LC_ID_DYLINKER:
+	case LC_DYLD_ENVIRONMENT:
+		free(lc->dylinker.name);
+		break;
+	case LC_SEGMENT:
+	case LC_SEGMENT_64:
+		rz_vector_free(lc->segment.sections);
+		break;
+	case LC_RPATH:
+		free(lc->rpath.path);
+		break;
+	default:
+		break;
+	}
+}
+
+static void export_fini(void *element, RZ_UNUSED void *user) {
+	struct mach0_export_t *export = element;
+	free(export->name);
+}
+
+/**
+ * \brief Reads the string stored at \p name_offset within the load command \p lc
+ */
+static char *mach0_read_load_command_string(RzBuffer *b, const struct mach0_load_command_t *lc, ut32 name_offset) {
+	if (name_offset >= lc->cmdsize) {
+		return NULL;
+	}
+	ut64 offset = lc->offset + name_offset;
+	return mach0_read_string_offset(b, &offset, lc->cmdsize - name_offset, false);
+}
+
+/**
+ * \brief Parses the sections that follows a segment load command
+ */
+static RzVector /*<struct MACH0_(section)>*/ *mach0_parse_segment_sections(RzBuffer *b, const struct mach0_load_command_t *lc, bool big_endian) {
+	const ut32 nsects = lc->segment.command.nsects;
+	const ut64 sections_size = (ut64)nsects * MACH0_SECTION_SIZE;
+	if (sections_size > lc->cmdsize || MACH0_SEGMENT_COMMAND_SIZE + sections_size > lc->cmdsize) {
+		return NULL;
+	}
+	RzVector *sections = rz_vector_new(sizeof(struct MACH0_(section)), NULL, NULL);
+	if (!sections || !rz_vector_reserve(sections, nsects)) {
+		rz_vector_free(sections);
+		return NULL;
+	}
+	ut64 offset = lc->offset + MACH0_SEGMENT_COMMAND_SIZE;
+	for (ut32 i = 0; i < nsects; i++) {
+		struct MACH0_(section) sect = { 0 };
+		if (!mach0_init_section(b, &offset, &sect, big_endian)) {
+			break;
+		}
+		rz_vector_push(sections, &sect);
+	}
+	return sections;
+}
+
+/**
+ * \brief Parses the command specific data of a load command and stores it into \p lc
+ */
+static void parse_load_command_data(struct MACH0_(obj_t) * bin, struct mach0_load_command_t *lc) {
+	RzBuffer *b = bin->b;
+	const bool be = bin->big_endian;
+	ut64 offset = lc->offset;
+
+	switch (lc->cmd) {
+	case LC_BUILD_VERSION: {
+		struct load_command hdr = { 0 };
+		if (!mach0_init_build_version_command(b, &offset, &hdr,
+			    &lc->build_version.platform, &lc->build_version.minos,
+			    &lc->build_version.sdk, &lc->build_version.ntools, be)) {
+			return;
+		}
+		lc->build_version.tools = rz_vector_new(sizeof(struct mach0_build_tool_t), NULL, NULL);
+		if (!lc->build_version.tools) {
+			return;
+		}
+		// the tools are stored after the command, within cmdsize.
+		for (ut32 k = 0; k < lc->build_version.ntools; k++) {
+			const ut64 tool_offset = sizeof(struct load_command) + 16 + (ut64)k * 8;
+			if (tool_offset >= lc->cmdsize) {
+				break;
+			}
+			struct mach0_build_tool_t tool = { 0 };
+			offset = lc->offset + tool_offset;
+			if (!rz_buf_read_ble32_offset(b, &offset, &tool.tool, be)) {
+				break;
+			}
+			tool.has_version = (tool_offset + 4) < lc->cmdsize &&
+				rz_buf_read_ble32_offset(b, &offset, &tool.version, be);
+			rz_vector_push(lc->build_version.tools, &tool);
+			if (!tool.has_version) {
+				break;
+			}
+		}
+		lc->has_data = true;
+		break;
+	}
+	case LC_MAIN:
+		lc->has_data = mach0_init_entry_point_command(b, &offset, &lc->entry_point, be);
+		break;
+	case LC_ID_DYLIB:
+	case LC_LOAD_DYLIB:
+	case LC_LOAD_WEAK_DYLIB:
+	case LC_REEXPORT_DYLIB:
+	case LC_LAZY_LOAD_DYLIB:
+	case LC_LOAD_UPWARD_DYLIB: {
+		struct dylib_command dl = { 0 };
+		if (!mach0_init_dylib_command(b, &offset, &dl, be)) {
+			return;
+		}
+		lc->dylib.dylib = dl.dylib;
+		offset = lc->offset + dl.dylib.name;
+		lc->dylib.name = mach0_read_string_offset(b, &offset, rz_buf_size(b), true);
+		lc->has_data = true;
+		break;
+	}
+	case LC_LOAD_DYLINKER:
+	case LC_ID_DYLINKER:
+	case LC_DYLD_ENVIRONMENT:
+		if (!mach0_init_dylinker_command(b, &offset, &lc->dylinker.command, be)) {
+			return;
+		}
+		lc->dylinker.name = mach0_read_load_command_string(b, lc, lc->dylinker.command.name);
+		lc->has_data = true;
+		break;
+	case LC_UUID:
+		lc->has_data = mach0_init_uuid_command(b, &offset, &lc->uuid, be);
+		break;
+	case LC_SEGMENT:
+	case LC_SEGMENT_64:
+		if (!mach0_init_segment_command(b, &offset, &lc->segment.command, be)) {
+			return;
+		}
+		lc->segment.sections = mach0_parse_segment_sections(b, lc, be);
+		lc->has_data = true;
+		break;
+	case LC_RPATH:
+		if (!mach0_init_rpath_command(b, &offset, &lc->rpath.command, be)) {
+			return;
+		}
+		lc->rpath.path = mach0_read_load_command_string(b, lc, lc->rpath.command.path);
+		lc->has_data = true;
+		break;
+	case LC_ENCRYPTION_INFO:
+	case LC_ENCRYPTION_INFO_64:
+		lc->has_data = mach0_init_encryption_info_command(b, &offset, &lc->encryption_info, be);
+		break;
+	case LC_CODE_SIGNATURE:
+	case LC_SEGMENT_SPLIT_INFO:
+	case LC_FUNCTION_STARTS:
+	case LC_DATA_IN_CODE:
+	case LC_DYLIB_CODE_SIGN_DRS:
+	case LC_LINKER_OPTIMIZATION_HINT:
+	case LC_DYLD_EXPORTS_TRIE:
+	case LC_DYLD_CHAINED_FIXUPS:
+		lc->has_data = mach0_init_linkedit_data_command(b, &offset, &lc->linkedit, be);
+		break;
+	case LC_SYMTAB:
+		lc->has_data = mach0_init_symtab_command(b, &offset, &lc->symtab, be);
+		break;
+	case LC_DYSYMTAB:
+		lc->has_data = mach0_init_dysymtab_command(b, &offset, &lc->dysymtab, be);
+		break;
+	case LC_DYLD_INFO:
+	case LC_DYLD_INFO_ONLY:
+		lc->has_data = mach0_init_dyld_info_command(b, &offset, &lc->dyld_info, be);
+		break;
+	case LC_VERSION_MIN_MACOSX:
+	case LC_VERSION_MIN_IPHONEOS:
+	case LC_VERSION_MIN_TVOS:
+	case LC_VERSION_MIN_WATCHOS:
+		lc->has_data = mach0_init_version_min_command(b, &offset, &lc->version_min, be);
+		break;
+	case LC_SOURCE_VERSION:
+		lc->has_data = mach0_init_source_version_command(b, &offset, &lc->source_version, be);
+		break;
+	case LC_THREAD:
+	case LC_UNIXTHREAD:
+		lc->has_data = mach0_init_thread_command(b, &offset, &lc->thread.command, be) &&
+			rz_buf_read_ble32_offset(b, &offset, &lc->thread.flavor, be) &&
+			rz_buf_read_ble32_offset(b, &offset, &lc->thread.count, be);
+		break;
+	default:
+		break;
+	}
+}
+
+/**
+ * \brief Parses all the load commands and stores them into bin->load_commands
+ *
+ * The last load command stored is marked as invalid when its size is invalid.
+ *
+ * \return false when a load command is out of bounds or cannot be read
+ */
+static bool parse_load_commands(struct MACH0_(obj_t) * bin) {
+	ut64 off = sizeof(struct MACH0_(mach_header)) + bin->options.header_at;
+	for (ut64 i = 0; i < bin->hdr.ncmds; i++) {
+		if (off > bin->size || off + sizeof(struct load_command) > bin->size) {
+			bprintf("mach0: out of bounds command\n");
+			return false;
+		}
+		struct load_command hdr = { 0 };
+		ut64 offset = off;
+		if (!mach0_init_load_command(bin->b, &offset, &hdr, bin->big_endian)) {
+			bprintf("Error: read (lc) at 0x%08" PFMT64x "\n", off);
+			return false;
+		}
+
+		struct mach0_load_command_t lc = { 0 };
+		lc.offset = off;
+		lc.cmd = hdr.cmd;
+		lc.cmdsize = hdr.cmdsize;
+		lc.is_valid = hdr.cmdsize >= 1 && off + hdr.cmdsize <= bin->size;
+		if (hdr.cmdsize >= 1) {
+			parse_load_command_data(bin, &lc);
+		}
+		if (!rz_vector_push(&bin->load_commands, &lc)) {
+			load_command_fini(&lc, NULL);
+			return false;
+		}
+		if (!lc.is_valid) {
+			bprintf("Warning: mach0_header %" PFMT64u " = cmdsize<1. (0x%" PFMT64x " vs 0x%" PFMT64x ")\n", i,
+				(ut64)(off + lc.cmdsize), (ut64)(bin->size));
+			break;
+		}
+		off += hdr.cmdsize;
+	}
+	return true;
+}
+
+static void print_data_in_code(struct MACH0_(obj_t) * bin, const struct mach0_load_command_t *lc) {
+	ut32 dataoff = lc->linkedit.dataoff;
+	ut32 datasize = lc->linkedit.datasize;
+	eprintf("data-in-code at 0x%x size %d\n", dataoff, datasize);
+	ut64 offset = dataoff;
+	// TODO table of non-instructions regions in __text
+	for (ut32 j = 0; j < datasize; j += sizeof(struct data_in_code_entry)) {
+		struct data_in_code_entry dice = { 0 };
+		if (!mach0_init_data_in_code_entry(bin->b, &offset, &dice, bin->big_endian)) {
+			break;
+		}
+		ut64 va = MACH0_(paddr_to_vaddr)(bin, dice.offset);
+		eprintf("Cd 4 %d @ 0x%" PFMT64x "\n", dice.length / 4, va);
+	}
 }
 
 static int init_items(struct MACH0_(obj_t) * bin) {
-	struct load_command lc = { 0, 0 };
 	bool is_first_thread = true;
 	char tmpbuf[64];
 
@@ -1454,46 +1929,37 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 	bin->platform = UT32_MAX;
 	bin->is_encrypted = 0;
 	if (bin->hdr.sizeofcmds > bin->size) {
-		bprintf("Warning: chopping hdr.sizeofcmds\n");
-		bin->hdr.sizeofcmds = bin->size - 128;
-		// return false;
+		bprintf("Warning: hdr.sizeofcmds is bigger than the file\n");
 	}
-	// bprintf ("Commands: %d\n", bin->hdr.ncmds);
-	for (ut64 i = 0, off = sizeof(struct MACH0_(mach_header)) + bin->options.header_at;
-		i < bin->hdr.ncmds; i++, off += lc.cmdsize) {
-		if (off > bin->size || off + sizeof(struct load_command) > bin->size) {
-			bprintf("mach0: out of bounds command\n");
-			return false;
-		}
-		if (!read_load_command(&lc, bin->b, off, bin->big_endian)) {
-			bprintf("Error: read (lc) at 0x%08" PFMT64x "\n", off);
-			return false;
-		}
 
-		if (lc.cmdsize < 1 || off + lc.cmdsize > bin->size) {
-			bprintf("Warning: mach0_header %" PFMT64u " = cmdsize<1. (0x%" PFMT64x " vs 0x%" PFMT64x ")\n", i,
-				(ut64)(off + lc.cmdsize), (ut64)(bin->size));
+	const bool all_parsed = parse_load_commands(bin);
+	const size_t n_commands = rz_vector_len(&bin->load_commands);
+	for (size_t i = 0; i < n_commands; i++) {
+		struct mach0_load_command_t *lc = rz_vector_index_ptr(&bin->load_commands, i);
+		if (!lc->is_valid) {
 			break;
 		}
+		const ut64 off = lc->offset;
+		struct load_command cmd = { .cmd = lc->cmd, .cmdsize = lc->cmdsize };
 
-		sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".offset", i), off);
-		const char *format_name = cmd_to_pf_definition(lc.cmd);
+		sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".offset", (ut64)i), off);
+		const char *format_name = cmd_to_pf_definition(lc->cmd);
 		if (format_name) {
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", i), format_name);
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", (ut64)i), format_name);
 		} else {
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", i), "[4]Ed (mach_load_command_type)cmd size");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", (ut64)i), "[4]Ed (mach_load_command_type)cmd size");
 		}
 
-		switch (lc.cmd) {
+		switch (lc->cmd) {
 		case LC_DATA_IN_CODE:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "data_in_code");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "data_in_code");
 			break;
 		case LC_RPATH:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "rpath");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "rpath");
 			break;
 		case LC_SEGMENT_64:
 		case LC_SEGMENT:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "segment");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "segment");
 			bin->nsegs++;
 			if (!parse_segments(bin, off)) {
 				RZ_LOG_ERROR("mach0: error parsing segment\n");
@@ -1502,165 +1968,130 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 			}
 			break;
 		case LC_SYMTAB:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "symtab");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "symtab");
 			if (!parse_symtab(bin, off)) {
 				RZ_LOG_ERROR("mach0: error parsing symtab\n");
 				return false;
 			}
 			break;
 		case LC_DYSYMTAB:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "dysymtab");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "dysymtab");
 			if (!parse_dysymtab(bin, off)) {
 				RZ_LOG_ERROR("mach0: error parsing dysymtab\n");
 				return false;
 			}
 			break;
 		case LC_DYLIB_CODE_SIGN_DRS:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "dylib_code_sign_drs");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "dylib_code_sign_drs");
 			break;
 		case LC_VERSION_MIN_MACOSX:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "version_min_macosx");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "version_min_macosx");
 			if (bin->platform == UT32_MAX) {
 				bin->platform = MACH0_PLATFORM_MACOS;
 			}
 			break;
 		case LC_VERSION_MIN_IPHONEOS:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "version_min_iphoneos");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "version_min_iphoneos");
 			if (bin->platform == UT32_MAX) {
 				bin->platform = MACH0_PLATFORM_IOS;
 			}
 			break;
 		case LC_VERSION_MIN_TVOS:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "version_min_tvos");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "version_min_tvos");
 			if (bin->platform == UT32_MAX) {
 				bin->platform = MACH0_PLATFORM_TVOS;
 			}
 			break;
 		case LC_VERSION_MIN_WATCHOS:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "version_min_watchos");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "version_min_watchos");
 			if (bin->platform == UT32_MAX) {
 				bin->platform = MACH0_PLATFORM_WATCHOS;
 			}
 			break;
-		case LC_BUILD_VERSION: {
-			ut32 platform;
-			if (!rz_buf_read_le32_at(bin->b, off + 8, &platform)) {
+		case LC_BUILD_VERSION:
+			if (!lc->has_data) {
 				break;
 			}
-			bin->platform = platform;
+			// NOTE: the platform has always been interpreted as little endian, regardless of the binary endianness.
+			bin->platform = bin->big_endian ? rz_swap_ut32(lc->build_version.platform) : lc->build_version.platform;
 			break;
-		}
 		case LC_UUID:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "uuid");
-			{
-				struct uuid_command uc = { 0 };
-				if (off + sizeof(struct uuid_command) > bin->size) {
-					RZ_LOG_ERROR("mach0: UUID out of bounds\n");
-					return false;
-				}
-				if (rz_buf_fread_at(bin->b, off, (ut8 *)&uc, "24c", 1) != -1) {
-					char key[128];
-					char val[128];
-					snprintf(key, sizeof(key) - 1, "uuid.%d", bin->uuidn++);
-					rz_hex_bin2str((ut8 *)&uc.uuid, 16, val);
-					sdb_set(bin->kv, key, val);
-					// for (i=0;i<16; i++) bprintf ("%02x%c", uc.uuid[i], (i==15)?'\n':'-');
-				}
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "uuid");
+			if (off + sizeof(struct uuid_command) > bin->size) {
+				RZ_LOG_ERROR("mach0: UUID out of bounds\n");
+				return false;
+			}
+			if (lc->has_data) {
+				char key[128];
+				char val[128];
+				snprintf(key, sizeof(key) - 1, "uuid.%d", bin->uuidn++);
+				rz_hex_bin2str(lc->uuid.uuid, sizeof(lc->uuid.uuid), val);
+				sdb_set(bin->kv, key, val);
 			}
 			break;
 		case LC_ENCRYPTION_INFO_64:
 			/* TODO: the struct is probably different here */
 		case LC_ENCRYPTION_INFO:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "encryption_info");
-			{
-				struct MACH0_(encryption_info_command) eic = { 0 };
-				ut8 seic[sizeof(struct MACH0_(encryption_info_command))] = { 0 };
-				if (off + sizeof(struct MACH0_(encryption_info_command)) > bin->size) {
-					RZ_LOG_ERROR("mach0: encryption info out of bounds\n");
-					return false;
-				}
-				if (rz_buf_read_at(bin->b, off, seic, sizeof(struct MACH0_(encryption_info_command))) != -1) {
-					eic.cmd = rz_read_ble32(&seic[0], bin->big_endian);
-					eic.cmdsize = rz_read_ble32(&seic[4], bin->big_endian);
-					eic.cryptoff = rz_read_ble32(&seic[8], bin->big_endian);
-					eic.cryptsize = rz_read_ble32(&seic[12], bin->big_endian);
-					eic.cryptid = rz_read_ble32(&seic[16], bin->big_endian);
-
-					bin->is_encrypted = eic.cryptid;
-					sdb_set(bin->kv, "crypto", "true");
-					sdb_num_set(bin->kv, "cryptid", eic.cryptid);
-					sdb_num_set(bin->kv, "cryptoff", eic.cryptoff);
-					sdb_num_set(bin->kv, "cryptsize", eic.cryptsize);
-					sdb_num_set(bin->kv, "cryptheader", off);
-				}
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "encryption_info");
+			if (off + sizeof(struct MACH0_(encryption_info_command)) > bin->size) {
+				RZ_LOG_ERROR("mach0: encryption info out of bounds\n");
+				return false;
+			}
+			if (lc->has_data) {
+				bin->is_encrypted = lc->encryption_info.cryptid;
+				sdb_set(bin->kv, "crypto", "true");
+				sdb_num_set(bin->kv, "cryptid", lc->encryption_info.cryptid);
+				sdb_num_set(bin->kv, "cryptoff", lc->encryption_info.cryptoff);
+				sdb_num_set(bin->kv, "cryptsize", lc->encryption_info.cryptsize);
+				sdb_num_set(bin->kv, "cryptheader", off);
 			}
 			break;
 		case LC_LOAD_DYLINKER: {
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "dylinker");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "dylinker");
 			RZ_FREE(bin->intrp);
-			// bprintf ("[mach0] load dynamic linker\n");
 			struct dylinker_command dy = { 0 };
-			ut8 sdy[sizeof(struct dylinker_command)] = { 0 };
 			if (off + sizeof(struct dylinker_command) > bin->size) {
 				RZ_LOG_ERROR("mach0: Cannot parse dylinker command\n");
 				return false;
 			}
-			if (rz_buf_read_at(bin->b, off, sdy, sizeof(struct dylinker_command)) == -1) {
+			ut64 offset = off;
+			if (!mach0_init_dylinker_command(bin->b, &offset, &dy, bin->big_endian)) {
 				RZ_LOG_ERROR("mach0: read (LC_DYLD_INFO) at 0x%08" PFMT64x "\n", off);
 			} else {
-				dy.cmd = rz_read_ble32(&sdy[0], bin->big_endian);
-				dy.cmdsize = rz_read_ble32(&sdy[4], bin->big_endian);
-				dy.name = rz_read_ble32(&sdy[8], bin->big_endian);
-
-				int len = dy.cmdsize;
-				char *buf = malloc(len + 1);
-				if (buf) {
-					// wtf @ off + 0xc ?
-					rz_buf_read_at(bin->b, off + 0xc, (ut8 *)buf, len);
-					buf[len] = 0;
-					free(bin->intrp);
-					bin->intrp = buf;
-				}
+				// the name is read right after the command and bound to cmdsize bytes
+				bin->intrp = mach0_read_string_offset(bin->b, &offset, dy.cmdsize, false);
 			}
 		} break;
-		case LC_MAIN: {
-			struct {
-				ut64 eo;
-				ut64 ss;
-			} ep = { 0 };
-			ut8 sep[2 * sizeof(ut64)] = { 0 };
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "main");
+		case LC_MAIN:
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "main");
 
 			if (!is_first_thread) {
 				RZ_LOG_ERROR("mach0: LC_MAIN with other threads\n");
 				return false;
 			}
-			if (off + 8 > bin->size || off + sizeof(ep) > bin->size) {
+			if (off + 8 > bin->size || off + 2 * sizeof(ut64) > bin->size) {
 				RZ_LOG_ERROR("mach0: invalid command size for main\n");
 				return false;
 			}
-			rz_buf_read_at(bin->b, off + 8, sep, 2 * sizeof(ut64));
-			ep.eo = rz_read_ble64(&sep[0], bin->big_endian);
-			ep.ss = rz_read_ble64(&sep[8], bin->big_endian);
 
-			bin->entry = ep.eo;
-			bin->main_cmd = lc;
+			bin->entry = lc->entry_point.entryoff;
+			bin->main_cmd = cmd;
 
 			sdb_num_set(bin->kv, "mach0.entry.offset", off + 8);
-			sdb_num_set(bin->kv, "stacksize", ep.ss);
+			sdb_num_set(bin->kv, "stacksize", lc->entry_point.stacksize);
 
 			is_first_thread = false;
-		} break;
+			break;
 		case LC_UNIXTHREAD:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "unixthread");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "unixthread");
 			if (!is_first_thread) {
 				RZ_LOG_ERROR("mach0: LC_UNIXTHREAD with other threads\n");
 				return false;
 			}
 			// fallthrough
 		case LC_THREAD:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "thread");
-			if (!parse_thread(bin, &lc, off, is_first_thread)) {
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "thread");
+			if (!parse_thread(bin, &cmd, off, is_first_thread)) {
 				RZ_LOG_ERROR("mach0: Cannot parse thread\n");
 				return false;
 			}
@@ -1668,7 +2099,7 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 			break;
 		case LC_LOAD_DYLIB:
 		case LC_LOAD_WEAK_DYLIB:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "load_dylib");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "load_dylib");
 			bin->nlibs++;
 			if (!parse_dylib(bin, off)) {
 				RZ_LOG_ERROR("mach0: Cannot parse dylib\n");
@@ -1677,9 +2108,8 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 			}
 			break;
 		case LC_DYLD_INFO:
-		case LC_DYLD_INFO_ONLY: {
-			ut8 dyldi[sizeof(struct dyld_info_command)] = { 0 };
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "dyld_info");
+		case LC_DYLD_INFO_ONLY:
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "dyld_info");
 			bin->dyld_info = calloc(1, sizeof(struct dyld_info_command));
 			if (bin->dyld_info) {
 				if (off + sizeof(struct dyld_info_command) > bin->size) {
@@ -1687,124 +2117,77 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 					RZ_FREE(bin->dyld_info);
 					return false;
 				}
-				if (rz_buf_read_at(bin->b, off, dyldi, sizeof(struct dyld_info_command)) == -1) {
+				ut64 offset = off;
+				if (!mach0_init_dyld_info_command(bin->b, &offset, bin->dyld_info, bin->big_endian)) {
 					RZ_FREE(bin->dyld_info);
 					RZ_LOG_ERROR("mach0: read (LC_DYLD_INFO) at 0x%08" PFMT64x "\n", off);
 				} else {
-					bin->dyld_info->cmd = rz_read_ble32(&dyldi[0], bin->big_endian);
-					bin->dyld_info->cmdsize = rz_read_ble32(&dyldi[4], bin->big_endian);
-					bin->dyld_info->rebase_off = rz_read_ble32(&dyldi[8], bin->big_endian);
-					bin->dyld_info->rebase_size = rz_read_ble32(&dyldi[12], bin->big_endian);
-					bin->dyld_info->bind_off = rz_read_ble32(&dyldi[16], bin->big_endian);
-					bin->dyld_info->bind_size = rz_read_ble32(&dyldi[20], bin->big_endian);
-					bin->dyld_info->weak_bind_off = rz_read_ble32(&dyldi[24], bin->big_endian);
-					bin->dyld_info->weak_bind_size = rz_read_ble32(&dyldi[28], bin->big_endian);
-					bin->dyld_info->lazy_bind_off = rz_read_ble32(&dyldi[32], bin->big_endian);
-					bin->dyld_info->lazy_bind_size = rz_read_ble32(&dyldi[36], bin->big_endian);
-					bin->dyld_info->export_off = rz_read_ble32(&dyldi[40], bin->big_endian) + bin->options.symbols_off;
-					bin->dyld_info->export_size = rz_read_ble32(&dyldi[44], bin->big_endian);
+					bin->dyld_info->export_off += bin->options.symbols_off;
 				}
 			}
-		} break;
+			break;
 		case LC_CODE_SIGNATURE:
 			parse_signature(bin, off);
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "signature");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "signature");
 			/* ut32 dataoff
 			// ut32 datasize */
 			break;
 		case LC_SOURCE_VERSION:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "version");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "version");
 			/* uint64_t  version;  */
 			/* A.B.C.D.E packed as a24.x10.c10.d10.e10 */
 			break;
 		case LC_SEGMENT_SPLIT_INFO:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "split_info");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "split_info");
 			/* TODO */
 			break;
 		case LC_FUNCTION_STARTS:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "function_starts");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "function_starts");
 			if (!parse_function_starts(bin, off)) {
 				RZ_LOG_ERROR("mach0: Cannot parse LC_FUNCTION_STARTS\n");
 			}
 			break;
 		case LC_REEXPORT_DYLIB:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "dylib");
+			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", (ut64)i), "dylib");
 			/* TODO */
 			break;
 		default:
-			// RZ_LOG_ERROR("mach0: Unknown header command %x\n", lc.cmd);
+			// RZ_LOG_ERROR("mach0: Unknown header command %x\n", lc->cmd);
 			break;
 		}
 	}
+	if (!all_parsed) {
+		return false;
+	}
+
+	// these commands require all the segments to be already parsed
 	bool has_chained_fixups = false;
-	for (ut64 i = 0, off = sizeof(struct MACH0_(mach_header)) + bin->options.header_at;
-		i < bin->hdr.ncmds; i++, off += lc.cmdsize) {
-
-		if (!read_load_command(&lc, bin->b, off, bin->big_endian)) {
-			bprintf("Error: read (lc) at 0x%08" PFMT64x "\n", off);
-			return false;
-		}
-
-		if (lc.cmdsize < 1 || off + lc.cmdsize > bin->size) {
-			bprintf("Warning: mach0_header %" PFMT64u " = cmdsize<1. (0x%" PFMT64x " vs 0x%" PFMT64x ")\n", i,
-				(ut64)(off + lc.cmdsize), (ut64)(bin->size));
+	for (size_t i = 0; i < n_commands; i++) {
+		const struct mach0_load_command_t *lc = rz_vector_index_ptr(&bin->load_commands, i);
+		if (!lc->is_valid) {
 			break;
 		}
-
-		sdb_num_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".offset", i), off);
-		const char *format_name = cmd_to_pf_definition(lc.cmd);
-		if (format_name) {
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", i), format_name);
-		} else {
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".format", i), "[4]Ed (mach_load_command_type)cmd size");
-		}
-
-		switch (lc.cmd) {
+		switch (lc->cmd) {
 		case LC_DATA_IN_CODE:
-			sdb_set(bin->kv, rz_strf(tmpbuf, "mach0_cmd_%" PFMT64u ".cmd", i), "data_in_code");
-			if (bin->options.verbose) {
-				ut8 buf[8];
-				rz_buf_read_at(bin->b, off + 8, buf, sizeof(buf));
-				ut32 dataoff = rz_read_ble32(buf, bin->big_endian);
-				ut32 datasize = rz_read_ble32(buf + 4, bin->big_endian);
-				eprintf("data-in-code at 0x%x size %d\n", dataoff, datasize);
-				ut8 *db = (ut8 *)malloc(datasize);
-				if (db) {
-					rz_buf_read_at(bin->b, dataoff, db, datasize);
-					// TODO table of non-instructions regions in __text
-					int j;
-					for (j = 0; j < datasize; j += 8) {
-						ut32 dw = rz_read_ble32(db + j, bin->big_endian);
-						// int kind = rz_read_ble16 (db + i + 4 + 2, bin->big_endian);
-						int len = rz_read_ble16(db + j + 4, bin->big_endian);
-						ut64 va = MACH0_(paddr_to_vaddr)(bin, dw);
-						//	eprintf ("# 0x%d -> 0x%x\n", dw, va);
-						//	eprintf ("0x%x kind %d len %d\n", dw, kind, len);
-						eprintf("Cd 4 %d @ 0x%" PFMT64x "\n", len / 4, va);
-					}
-				}
+			if (bin->options.verbose && lc->has_data) {
+				print_data_in_code(bin, lc);
 			}
 			break;
 		case LC_DYLD_EXPORTS_TRIE:
-			if (bin->options.verbose) {
-				ut8 buf[8];
-				rz_buf_read_at(bin->b, off + 8, buf, sizeof(buf));
-				ut32 dataoff = rz_read_ble32(buf, bin->big_endian);
-				ut32 datasize = rz_read_ble32(buf + 4, bin->big_endian);
-				eprintf("exports trie at 0x%x size %d\n", dataoff, datasize);
+			if (bin->options.verbose && lc->has_data) {
+				eprintf("exports trie at 0x%x size %d\n", lc->linkedit.dataoff, lc->linkedit.datasize);
 			}
 			break;
-		case LC_DYLD_CHAINED_FIXUPS: {
-			ut8 buf[8];
-			if (rz_buf_read_at(bin->b, off + 8, buf, sizeof(buf)) == sizeof(buf)) {
-				ut32 dataoff = rz_read_ble32(buf, bin->big_endian);
-				ut32 datasize = rz_read_ble32(buf + 4, bin->big_endian);
+		case LC_DYLD_CHAINED_FIXUPS:
+			if (lc->has_data) {
 				if (bin->options.verbose) {
-					eprintf("chained fixups at 0x%x size %d\n", dataoff, datasize);
+					eprintf("chained fixups at 0x%x size %d\n", lc->linkedit.dataoff, lc->linkedit.datasize);
 				}
-				has_chained_fixups = MACH0_(parse_chained_fixups)(bin, dataoff, datasize);
+				has_chained_fixups = MACH0_(parse_chained_fixups)(bin, lc->linkedit.dataoff, lc->linkedit.datasize);
 			}
-		} break;
+			break;
+		default:
+			break;
 		}
 	}
 
@@ -1817,6 +2200,224 @@ static int init_items(struct MACH0_(obj_t) * bin) {
 	return true;
 }
 
+static bool add_export(struct MACH0_(obj_t) * bin, const char *name, ut64 flags, ut64 offset) {
+	struct mach0_export_t export = {
+		.name = rz_str_dup(name),
+		.flags = flags,
+		.offset = offset,
+	};
+	if (!export.name || !rz_vector_push(&bin->exports, &export)) {
+		free(export.name);
+		return false;
+	}
+	return true;
+}
+
+/**
+ * \brief Parses the exports trie pointed by LC_DYLD_INFO and stores the exports into bin->exports
+ */
+static void parse_exports(struct MACH0_(obj_t) * bin) {
+	if (!bin->dyld_info) {
+		return;
+	}
+
+	size_t count = 0;
+	bool collect = true;
+	ut8 *p = NULL;
+	ut8 *trie = NULL;
+	RzList *states = NULL;
+	ut64 size = bin->dyld_info->export_size;
+	if (!size || size >= SIZE_MAX) {
+		return;
+	}
+	trie = calloc(size + 1, 1);
+	if (!trie) {
+		return;
+	}
+	ut8 *end = trie + size;
+
+	ut64 offset = bin->dyld_info->export_off;
+	if (!rz_buf_read_offset(bin->b, &offset, trie, size)) {
+		goto beach;
+	}
+
+	states = rz_list_newf((RzListFree)free);
+	if (!states) {
+		goto beach;
+	}
+
+	TrieState *root = RZ_NEW0(TrieState);
+	if (!root) {
+		goto beach;
+	}
+	root->node = trie;
+	root->i = 0;
+	root->label = NULL;
+	rz_list_push(states, root);
+
+	do {
+		TrieState *state = rz_list_last_val(states);
+		p = state->node;
+		ut64 len = read_uleb128(&p, end);
+		if (len == UT64_MAX) {
+			break;
+		}
+		if (len) {
+			ut64 flags = read_uleb128(&p, end);
+			if (flags == UT64_MAX) {
+				break;
+			}
+			ut64 offset = read_uleb128(&p, end);
+			if (offset == UT64_MAX) {
+				break;
+			}
+			ut64 resolver = 0;
+			bool isReexport = flags & EXPORT_SYMBOL_FLAGS_REEXPORT;
+			bool hasResolver = flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
+			if (hasResolver) {
+				ut64 res = read_uleb128(&p, end);
+				if (res == UT64_MAX) {
+					break;
+				}
+				resolver = res + bin->options.header_at;
+			} else if (isReexport) {
+				p += strlen((char *)p) + 1;
+				// TODO: handle this
+			}
+			if (!isReexport) {
+				offset += bin->options.header_at;
+			}
+			if (collect && !isReexport) {
+				char *name = NULL;
+				RzListIter *iter;
+				TrieState *s;
+				rz_list_foreach (states, iter, s) {
+					if (!s->label) {
+						continue;
+					}
+					name = rz_str_append(name, s->label);
+				}
+				if (!name) {
+					// stop collecting the exports, but keep counting them.
+					RZ_LOG_ERROR("malformed export trie\n");
+					collect = false;
+				} else if (hasResolver) {
+					char *stub_name = rz_str_newf("stub.%s", name);
+					add_export(bin, stub_name, flags, offset);
+					add_export(bin, name, flags, resolver);
+					free(stub_name);
+				} else {
+					add_export(bin, name, flags, offset);
+				}
+				free(name);
+			}
+			if (!isReexport) {
+				if (hasResolver) {
+					count++;
+				}
+				count++;
+			}
+		}
+		ut64 child_count = read_uleb128(&p, end);
+		if (child_count == UT64_MAX) {
+			goto beach;
+		}
+		if (state->i == child_count) {
+			free(rz_list_pop(states));
+			continue;
+		}
+		if (!state->next_child) {
+			state->next_child = p;
+		} else {
+			p = state->next_child;
+		}
+		TrieState *next = RZ_NEW0(TrieState);
+		if (!next) {
+			goto beach;
+		}
+		next->label = (char *)p;
+		p += strlen(next->label) + 1;
+		if (p >= end) {
+			RZ_LOG_ERROR("malformed export trie\n");
+			RZ_FREE(next);
+			goto beach;
+		}
+		ut64 tr = read_uleb128(&p, end);
+		if (tr == UT64_MAX) {
+			RZ_FREE(next);
+			goto beach;
+		}
+		if (tr >= size) {
+			RZ_LOG_ERROR("malformed export trie\n");
+			RZ_FREE(next);
+			goto beach;
+		}
+		next->node = trie + (size_t)tr;
+		{
+			// avoid loops
+			RzListIter *it;
+			TrieState *s;
+			rz_list_foreach (states, it, s) {
+				if (s->node == next->node) {
+					RZ_LOG_ERROR("malformed export trie\n");
+					RZ_FREE(next);
+					goto beach;
+				}
+			}
+		}
+		next->i = 0;
+		state->i++;
+		state->next_child = p;
+		rz_list_push(states, next);
+	} while (rz_list_length(states));
+
+beach:
+	bin->exports_count = count;
+	rz_list_free(states);
+	free(trie);
+}
+
+static void init_entrypoint(struct MACH0_(obj_t) * bin) {
+	ut64 ea = entry_to_vaddr(bin);
+	if (ea == 0 || ea == UT64_MAX) {
+		return;
+	}
+	bin->entrypoint.addr = ea;
+	bin->entrypoint.offset = MACH0_(vaddr_to_paddr)(bin, ea);
+	bin->entrypoint.haddr = sdb_num_get(bin->kv, "mach0.entry.offset");
+	bin->has_entrypoint = true;
+	sdb_num_set(bin->kv, "mach0.entry.vaddr", bin->entrypoint.addr);
+	sdb_num_set(bin->kv, "mach0.entry.paddr", bin->entry);
+}
+
+/**
+ * \brief Finds main via the first call after the entrypoint.
+ * XXX: X86 only and hacky! Used only when LC_MAIN points to address 0.
+ */
+static ut64 find_main_fallback(struct MACH0_(obj_t) * bin) {
+	ut8 b[128];
+	ut64 entry = MACH0_(vaddr_to_paddr)(bin, bin->entry);
+	if (entry > bin->size || entry + sizeof(b) > bin->size) {
+		return UT64_MAX;
+	}
+	ut64 offset = entry;
+	if (!rz_buf_read_offset(bin->b, &offset, b, sizeof(b))) {
+		return UT64_MAX;
+	}
+	ut64 addr = 0;
+	for (int i = 0; i < 64; i++) {
+		if (b[i] == 0xe8 && !b[i + 3] && !b[i + 4]) {
+			int delta = b[i + 1] | (b[i + 2] << 8) | (b[i + 3] << 16) | (b[i + 4] << 24);
+			addr = bin->entry + i + 5 + delta;
+			break;
+		}
+	}
+	if (!addr) {
+		addr = entry;
+	}
+	return addr;
+}
+
 static bool init(struct MACH0_(obj_t) * mo) {
 	if (!init_hdr(mo)) {
 		return false;
@@ -1825,6 +2426,11 @@ static bool init(struct MACH0_(obj_t) * mo) {
 		Eprintf("Warning: Cannot initialize items\n");
 	}
 	mo->baddr = MACH0_(get_baddr)(mo);
+	parse_exports(mo);
+	init_entrypoint(mo);
+	if (mo->main_cmd.cmd == LC_MAIN && !(mo->entry + mo->baddr)) {
+		mo->main_fallback = find_main_fallback(mo);
+	}
 	return true;
 }
 
@@ -1857,6 +2463,8 @@ void *MACH0_(mach0_free)(struct MACH0_(obj_t) * mo) {
 	free(mo->signature);
 	free(mo->intrp);
 	free(mo->compiler);
+	rz_vector_fini(&mo->load_commands);
+	rz_vector_fini(&mo->exports);
 	struct mach0_chained_fixups_t *cf = &mo->chained_fixups;
 	if (cf->starts) {
 		for (i = 0; i < cf->starts_count; i++) {
@@ -1887,16 +2495,25 @@ void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, RzBinFile *bf) {
 	options->patch_relocs = true;
 }
 
+/**
+ * \brief Parses the mach0 binary contained in \p buf
+ *
+ * All the information of the binary is parsed here only once and stored in the returned object;
+ * all the other MACH0_() apis use the parsed information without reading again the buffer.
+ */
 struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * options) {
 	rz_return_val_if_fail(buf, NULL);
 	struct MACH0_(obj_t) *bin = RZ_NEW0(struct MACH0_(obj_t));
 	if (bin) {
 		bin->b = rz_buf_ref(buf);
 		bin->main_addr = UT64_MAX;
+		bin->main_fallback = UT64_MAX;
 		bin->kv = sdb_new(NULL, "bin.mach0", 0);
 		bin->hash = rz_hash_new();
 		bin->size = rz_buf_size(bin->b);
 		rz_pvector_init(&bin->imports_by_ord, NULL);
+		rz_vector_init(&bin->load_commands, sizeof(struct mach0_load_command_t), load_command_fini, NULL);
+		rz_vector_init(&bin->exports, sizeof(struct mach0_export_t), export_fini, NULL);
 		if (options) {
 			bin->options = *options;
 		}
@@ -2174,7 +2791,7 @@ RzList /*<char *>*/ *MACH0_(section_flag_to_rzlist)(ut64 flag) {
 }
 
 // XXX this function is called so many times
-struct section_t *MACH0_(get_sections)(struct MACH0_(obj_t) * bin) {
+struct section_t *MACH0_(get_sections)(const struct MACH0_(obj_t) * bin) {
 	rz_return_val_if_fail(bin, NULL);
 	struct section_t *sections;
 	char sectname[64], raw_segname[17];
@@ -2182,7 +2799,7 @@ struct section_t *MACH0_(get_sections)(struct MACH0_(obj_t) * bin) {
 
 	/* for core files */
 	if (bin->nsects < 1 && bin->nsegs > 0) {
-		struct MACH0_(segment_command) * seg;
+		const struct MACH0_(segment_command) *seg;
 		if (!(sections = calloc((bin->nsegs + 1), sizeof(struct section_t)))) {
 			return NULL;
 		}
@@ -2323,7 +2940,7 @@ static int inSymtab(HtSP *hash, const char *name, ut64 addr) {
  * \param stridx the index into the string table, such as n_strx from a nlist symbol entry
  * \param filter whether to call rz_str_filter() on the string before returning
  */
-RZ_API RZ_OWN char *MACH0_(get_name)(struct MACH0_(obj_t) * mo, ut32 stridx, bool filter) {
+RZ_API RZ_OWN char *MACH0_(get_name)(const struct MACH0_(obj_t) * mo, ut32 stridx, bool filter) {
 	size_t i = 0;
 	if (!mo->symstr || stridx >= mo->symstrlen) {
 		return NULL;
@@ -2344,166 +2961,6 @@ RZ_API RZ_OWN char *MACH0_(get_name)(struct MACH0_(obj_t) * mo, ut32 stridx, boo
 		return res;
 	}
 	return NULL;
-}
-
-static int walk_exports(struct MACH0_(obj_t) * bin, ExportsIterator iterator, void *ctx) {
-	rz_return_val_if_fail(bin, 0);
-	if (!bin->dyld_info) {
-		return 0;
-	}
-
-	size_t count = 0;
-	ut8 *p = NULL;
-	ut8 *trie = NULL;
-	RzList *states = NULL;
-	ut64 size = bin->dyld_info->export_size;
-	if (!size || size >= SIZE_MAX) {
-		return count;
-	}
-	trie = calloc(size + 1, 1);
-	if (!trie) {
-		return count;
-	}
-	ut8 *end = trie + size;
-
-	if (rz_buf_read_at(bin->b, bin->dyld_info->export_off, trie, bin->dyld_info->export_size) != size) {
-		goto beach;
-	}
-
-	states = rz_list_newf((RzListFree)free);
-	if (!states) {
-		goto beach;
-	}
-
-	TrieState *root = RZ_NEW0(TrieState);
-	if (!root) {
-		goto beach;
-	}
-	root->node = trie;
-	root->i = 0;
-	root->label = NULL;
-	rz_list_push(states, root);
-
-	do {
-		TrieState *state = rz_list_last_val(states);
-		p = state->node;
-		ut64 len = read_uleb128(&p, end);
-		if (len == UT64_MAX) {
-			break;
-		}
-		if (len) {
-			ut64 flags = read_uleb128(&p, end);
-			if (flags == UT64_MAX) {
-				break;
-			}
-			ut64 offset = read_uleb128(&p, end);
-			if (offset == UT64_MAX) {
-				break;
-			}
-			ut64 resolver = 0;
-			bool isReexport = flags & EXPORT_SYMBOL_FLAGS_REEXPORT;
-			bool hasResolver = flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER;
-			if (hasResolver) {
-				ut64 res = read_uleb128(&p, end);
-				if (res == UT64_MAX) {
-					break;
-				}
-				resolver = res + bin->options.header_at;
-			} else if (isReexport) {
-				p += strlen((char *)p) + 1;
-				// TODO: handle this
-			}
-			if (!isReexport) {
-				offset += bin->options.header_at;
-			}
-			if (iterator && !isReexport) {
-				char *name = NULL;
-				RzListIter *iter;
-				TrieState *s;
-				rz_list_foreach (states, iter, s) {
-					if (!s->label) {
-						continue;
-					}
-					name = rz_str_append(name, s->label);
-				}
-				if (!name) {
-					RZ_LOG_ERROR("malformed export trie\n");
-					goto beach;
-				}
-				if (hasResolver) {
-					char *stub_name = rz_str_newf("stub.%s", name);
-					iterator(bin, stub_name, flags, offset, ctx);
-					iterator(bin, name, flags, resolver, ctx);
-					RZ_FREE(stub_name);
-				} else {
-					iterator(bin, name, flags, offset, ctx);
-				}
-				RZ_FREE(name);
-			}
-			if (!isReexport) {
-				if (hasResolver) {
-					count++;
-				}
-				count++;
-			}
-		}
-		ut64 child_count = read_uleb128(&p, end);
-		if (child_count == UT64_MAX) {
-			goto beach;
-		}
-		if (state->i == child_count) {
-			free(rz_list_pop(states));
-			continue;
-		}
-		if (!state->next_child) {
-			state->next_child = p;
-		} else {
-			p = state->next_child;
-		}
-		TrieState *next = RZ_NEW0(TrieState);
-		if (!next) {
-			goto beach;
-		}
-		next->label = (char *)p;
-		p += strlen(next->label) + 1;
-		if (p >= end) {
-			RZ_LOG_ERROR("malformed export trie\n");
-			RZ_FREE(next);
-			goto beach;
-		}
-		ut64 tr = read_uleb128(&p, end);
-		if (tr == UT64_MAX) {
-			RZ_FREE(next);
-			goto beach;
-		}
-		if (tr >= size) {
-			RZ_LOG_ERROR("malformed export trie\n");
-			RZ_FREE(next);
-			goto beach;
-		}
-		next->node = trie + (size_t)tr;
-		{
-			// avoid loops
-			RzListIter *it;
-			TrieState *s;
-			rz_list_foreach (states, it, s) {
-				if (s->node == next->node) {
-					RZ_LOG_ERROR("malformed export trie\n");
-					RZ_FREE(next);
-					goto beach;
-				}
-			}
-		}
-		next->i = 0;
-		state->i++;
-		state->next_child = p;
-		rz_list_push(states, next);
-	} while (rz_list_length(states));
-
-beach:
-	rz_list_free(states);
-	RZ_FREE(trie);
-	return count;
 }
 
 static void assign_export_symbol_t(struct MACH0_(obj_t) * bin, const char *name, ut64 flags, ut64 offset, void *ctx) {
@@ -2538,7 +2995,7 @@ const struct symbol_t *MACH0_(get_symbols)(struct MACH0_(obj_t) * bin) {
 	}
 
 	rz_return_val_if_fail(bin, NULL);
-	int n_exports = walk_exports(bin, NULL, NULL);
+	int n_exports = bin->exports_count;
 
 	symbols_count = n_exports;
 	j = 0; // symbol_idx
@@ -2697,7 +3154,10 @@ const struct symbol_t *MACH0_(get_symbols)(struct MACH0_(obj_t) * bin) {
 		sym_ctx.j = j;
 		sym_ctx.symbols_count = symbols_count;
 		sym_ctx.hash = hash;
-		walk_exports(bin, assign_export_symbol_t, &sym_ctx);
+		const struct mach0_export_t *export;
+		rz_vector_foreach (&bin->exports, export) {
+			assign_export_symbol_t(bin, export->name, export->flags, export->offset, &sym_ctx);
+		}
 		j = sym_ctx.j;
 	}
 	ht_sp_free(hash);
@@ -2769,54 +3229,20 @@ size_t MACH0_(imports_count)(struct MACH0_(obj_t) * bin) {
 	}
 }
 
-struct addr_t *MACH0_(get_entrypoint)(struct MACH0_(obj_t) * bin) {
+struct addr_t *MACH0_(get_entrypoint)(const struct MACH0_(obj_t) * bin) {
 	rz_return_val_if_fail(bin, NULL);
-
-	ut64 ea = entry_to_vaddr(bin);
-	if (ea == 0 || ea == UT64_MAX) {
+	if (!bin->has_entrypoint) {
 		return NULL;
 	}
 	struct addr_t *entry = RZ_NEW0(struct addr_t);
 	if (!entry) {
 		return NULL;
 	}
-	entry->addr = ea;
-	entry->offset = MACH0_(vaddr_to_paddr)(bin, entry->addr);
-	entry->haddr = sdb_num_get(bin->kv, "mach0.entry.offset");
-	sdb_num_set(bin->kv, "mach0.entry.vaddr", entry->addr);
-	sdb_num_set(bin->kv, "mach0.entry.paddr", bin->entry);
-
-	if (entry->offset == 0 && !bin->sects) {
-		int i;
-		for (i = 0; i < bin->nsects; i++) {
-			// XXX: section name shoudnt matter .. just check for exec flags
-			if (!strncmp(bin->sects[i].sectname, "__text", 6)) {
-				entry->offset = (ut64)bin->sects[i].offset;
-				sdb_num_set(bin->kv, "mach0.entry", entry->offset);
-				entry->addr = (ut64)bin->sects[i].addr;
-				if (!entry->addr) { // workaround for object files
-					eprintf("entrypoint is 0...\n");
-					// XXX(lowlyw) there's technically not really entrypoints
-					// for .o files, so ignore this...
-					// entry->addr = entry->offset;
-				}
-				break;
-			}
-		}
-		bin->entry = entry->addr;
-	}
+	*entry = bin->entrypoint;
 	return entry;
 }
 
-void MACH0_(kv_loadlibs)(struct MACH0_(obj_t) * bin) {
-	int i;
-	char tmpbuf[32];
-	for (i = 0; i < bin->nlibs; i++) {
-		sdb_set(bin->kv, rz_strf(tmpbuf, "libs.%d.name", i), bin->libs[i]);
-	}
-}
-
-struct lib_t *MACH0_(get_libs)(struct MACH0_(obj_t) * bin) {
+struct lib_t *MACH0_(get_libs)(const struct MACH0_(obj_t) * bin) {
 	struct lib_t *libs;
 	int i;
 
@@ -2826,9 +3252,7 @@ struct lib_t *MACH0_(get_libs)(struct MACH0_(obj_t) * bin) {
 	if (!(libs = calloc((bin->nlibs + 1), sizeof(struct lib_t)))) {
 		return NULL;
 	}
-	char tmpbuf[32];
 	for (i = 0; i < bin->nlibs; i++) {
-		sdb_set(bin->kv, rz_strf(tmpbuf, "libs.%d.name", i), bin->libs[i]);
 		strncpy(libs[i].name, bin->libs[i], RZ_BIN_MACH0_STRING_LENGTH - 1);
 		libs[i].name[RZ_BIN_MACH0_STRING_LENGTH - 1] = '\0';
 		libs[i].last = 0;
@@ -2837,7 +3261,7 @@ struct lib_t *MACH0_(get_libs)(struct MACH0_(obj_t) * bin) {
 	return libs;
 }
 
-ut64 MACH0_(get_baddr)(struct MACH0_(obj_t) * bin) {
+ut64 MACH0_(get_baddr)(const struct MACH0_(obj_t) * bin) {
 	int i;
 
 	if (bin->hdr.filetype != MH_EXECUTE && bin->hdr.filetype != MH_DYLINKER &&
@@ -2852,7 +3276,7 @@ ut64 MACH0_(get_baddr)(struct MACH0_(obj_t) * bin) {
 	return 0;
 }
 
-char *MACH0_(get_class)(struct MACH0_(obj_t) * bin) {
+char *MACH0_(get_class)(const struct MACH0_(obj_t) * bin) {
 #if RZ_BIN_MACH064
 	return rz_str_dup("MACH064");
 #else
@@ -2863,7 +3287,7 @@ char *MACH0_(get_class)(struct MACH0_(obj_t) * bin) {
 // XXX we are mixing up bits from cpu and opcodes
 // since thumb use 16 bits opcode but run in 32 bits
 // cpus  so here we should only return 32 or 64
-int MACH0_(get_bits)(struct MACH0_(obj_t) * bin) {
+int MACH0_(get_bits)(const struct MACH0_(obj_t) * bin) {
 	if (bin) {
 		int bits = MACH0_(get_bits_from_hdr)(&bin->hdr);
 		if (bin->hdr.cputype == CPU_TYPE_ARM && bin->entry & 1) {
@@ -2874,7 +3298,7 @@ int MACH0_(get_bits)(struct MACH0_(obj_t) * bin) {
 	return 32;
 }
 
-int MACH0_(get_bits_from_hdr)(struct MACH0_(mach_header) * hdr) {
+int MACH0_(get_bits_from_hdr)(const struct MACH0_(mach_header) * hdr) {
 	if (hdr->magic == MH_MAGIC_64 || hdr->magic == MH_CIGAM_64) {
 		return 64;
 	}
@@ -2894,43 +3318,43 @@ bool MACH0_(is_big_endian)(RZ_NONNULL RzBuffer *buf) {
 	return big_endian;
 }
 
-const char *MACH0_(get_intrp)(struct MACH0_(obj_t) * bin) {
+const char *MACH0_(get_intrp)(const struct MACH0_(obj_t) * bin) {
 	return bin ? bin->intrp : NULL;
 }
 
-const char *MACH0_(get_platform)(struct MACH0_(obj_t) * bin) {
+const char *MACH0_(get_platform)(const struct MACH0_(obj_t) * bin) {
 	rz_return_val_if_fail(bin, "unknown");
 	return rz_mach0_platform_to_string(bin->platform);
 }
 
-const char *MACH0_(get_cputype_from_hdr)(struct MACH0_(mach_header) * hdr) {
+const char *MACH0_(get_cputype_from_hdr)(const struct MACH0_(mach_header) * hdr) {
 	rz_return_val_if_fail(hdr, "unknown");
 	return rz_mach0_cputype_to_string(hdr->cputype);
 }
 
-const char *MACH0_(get_cputype)(struct MACH0_(obj_t) * bin) {
+const char *MACH0_(get_cputype)(const struct MACH0_(obj_t) * bin) {
 	return bin ? MACH0_(get_cputype_from_hdr)(&bin->hdr) : "unknown";
 }
 
-char *MACH0_(get_cpusubtype_from_hdr)(struct MACH0_(mach_header) * hdr) {
+char *MACH0_(get_cpusubtype_from_hdr)(const struct MACH0_(mach_header) * hdr) {
 	rz_return_val_if_fail(hdr, NULL);
 	return rz_str_dup(rz_mach0_cpusubtype_tostring(hdr->cputype, hdr->cpusubtype));
 }
 
-char *MACH0_(get_cpusubtype)(struct MACH0_(obj_t) * bin) {
+char *MACH0_(get_cpusubtype)(const struct MACH0_(obj_t) * bin) {
 	return bin ? MACH0_(get_cpusubtype_from_hdr)(&bin->hdr) : rz_str_dup("Unknown");
 }
 
-bool MACH0_(is_pie)(struct MACH0_(obj_t) * bin) {
+bool MACH0_(is_pie)(const struct MACH0_(obj_t) * bin) {
 	return (bin && bin->hdr.filetype == MH_EXECUTE && bin->hdr.flags & MH_PIE);
 }
 
-bool MACH0_(has_nx)(struct MACH0_(obj_t) * bin) {
+bool MACH0_(has_nx)(const struct MACH0_(obj_t) * bin) {
 	return (bin && bin->hdr.filetype == MH_EXECUTE &&
 		bin->hdr.flags & MH_NO_HEAP_EXECUTION);
 }
 
-bool MACH0_(has_ptr_auth)(struct MACH0_(obj_t) * bin) {
+bool MACH0_(has_ptr_auth)(const struct MACH0_(obj_t) * bin) {
 	if (bin->has_pac_sections) {
 		return true;
 	}
@@ -2998,7 +3422,7 @@ static const char *mach0_security_features[] = {
 	"com.apple.security.cs.debugger",
 };
 
-HtSS *MACH0_(get_security)(struct MACH0_(obj_t) * bin) {
+HtSS *MACH0_(get_security)(const struct MACH0_(obj_t) * bin) {
 	if (RZ_STR_ISEMPTY(bin->signature)) {
 		return NULL;
 	}
@@ -3020,7 +3444,7 @@ HtSS *MACH0_(get_security)(struct MACH0_(obj_t) * bin) {
 	return security;
 }
 
-char *MACH0_(get_filetype_from_hdr)(struct MACH0_(mach_header) * hdr) {
+char *MACH0_(get_filetype_from_hdr)(const struct MACH0_(mach_header) * hdr) {
 	const char *mhtype = "Unknown";
 	switch (hdr->filetype) {
 	case MH_OBJECT: mhtype = "Relocatable object"; break;
@@ -3039,14 +3463,11 @@ char *MACH0_(get_filetype_from_hdr)(struct MACH0_(mach_header) * hdr) {
 	return rz_str_dup(mhtype);
 }
 
-char *MACH0_(get_filetype)(struct MACH0_(obj_t) * bin) {
+char *MACH0_(get_filetype)(const struct MACH0_(obj_t) * bin) {
 	return bin ? MACH0_(get_filetype_from_hdr)(&bin->hdr) : rz_str_dup("Unknown");
 }
 
 ut64 MACH0_(get_main)(struct MACH0_(obj_t) * bin) {
-	ut64 addr = UT64_MAX;
-	int i;
-
 	// 0 = sscanned but no main found
 	// -1 = not scanned, so no main
 	// other = valid main addr
@@ -3056,378 +3477,245 @@ ut64 MACH0_(get_main)(struct MACH0_(obj_t) * bin) {
 	if (bin->main_addr != 0 && bin->main_addr != UT64_MAX) {
 		return bin->main_addr;
 	}
-	// dummy call to initialize things
-	free(MACH0_(get_entrypoint)(bin));
 
-	bin->main_addr = 0;
-
-	if (addr == UT64_MAX && bin->main_cmd.cmd == LC_MAIN) {
+	ut64 addr = UT64_MAX;
+	if (bin->main_cmd.cmd == LC_MAIN) {
 		addr = bin->entry + bin->baddr;
 	}
-
 	if (!addr) {
-		ut8 b[128];
-		ut64 entry = MACH0_(vaddr_to_paddr)(bin, bin->entry);
-		// XXX: X86 only and hacky!
-		if (entry > bin->size || entry + sizeof(b) > bin->size) {
-			return UT64_MAX;
-		}
-		i = rz_buf_read_at(bin->b, entry, b, sizeof(b));
-		if (i < 80) {
-			return UT64_MAX;
-		}
-		for (i = 0; i < 64; i++) {
-			if (b[i] == 0xe8 && !b[i + 3] && !b[i + 4]) {
-				int delta = b[i + 1] | (b[i + 2] << 8) | (b[i + 3] << 16) | (b[i + 4] << 24);
-				addr = bin->entry + i + 5 + delta;
-				break;
-			}
-		}
-		if (!addr) {
-			addr = entry;
-		}
+		addr = bin->main_fallback;
 	}
 	return bin->main_addr = addr;
 }
 
-void MACH0_(mach_headerfields)(RzBinFile *bf) {
-	PrintfCallback cb_printf = bf->rbin->cb_printf;
-	void *cons = bf->rbin->cb_printf_user;
-	if (!cb_printf) {
-		cb_printf = (PrintfCallback)rz_cb_default_printf;
+/**
+ * \brief Converts a version encoded as xxxx.yy.zz into a string.
+ */
+static const char *version_to_string(char *buffer, size_t size, ut32 version) {
+	snprintf(buffer, size, "%u.%u.%u", version >> 16, (version >> 8) & 0xff, version & 0xff);
+	return buffer;
+}
+
+/**
+ * \brief Converts a source version encoded as a24.b10.c10.d10.e10 into a string.
+ */
+static const char *source_version_to_string(char *buffer, size_t size, ut64 version) {
+	snprintf(buffer, size, "%" PFMT64u ".%" PFMT64u ".%" PFMT64u ".%" PFMT64u ".%" PFMT64u,
+		version >> 40, (version >> 30) & 0x3ff, (version >> 20) & 0x3ff, (version >> 10) & 0x3ff, version & 0x3ff);
+	return buffer;
+}
+
+static const char *cputype_to_string(ut32 cputype) {
+	switch (cputype) {
+	case CPU_TYPE_VAX: return "vax";
+	case CPU_TYPE_MC680x0: return "m68k";
+	case CPU_TYPE_X86: return "x86";
+	case CPU_TYPE_X86_64: return "x86_64";
+	case CPU_TYPE_MIPS: return "mips";
+	case CPU_TYPE_MC98000: return "mc98000";
+	case CPU_TYPE_HPPA: return "HPPA";
+	case CPU_TYPE_ARM: return "arm";
+	case CPU_TYPE_ARM64: return "arm64";
+	case CPU_TYPE_ARM64_32: return "arm64_32";
+	case CPU_TYPE_MC88000: return "mc88000";
+	case CPU_TYPE_SPARC: return "sparc";
+	case CPU_TYPE_I860: return "i860";
+	case CPU_TYPE_POWERPC: return "ppc";
+	case CPU_TYPE_POWERPC64: return "ppc64";
+	default: return NULL;
 	}
-	RzBuffer *buf = bf->buf;
-	ut64 length = rz_buf_size(buf);
-	int n = 0;
-	bool big_endian;
-	struct MACH0_(mach_header) *mh = MACH0_(get_hdr)(buf, &big_endian);
-	if (!mh) {
-		return;
+}
+
+static bool mach_structure_add_section(RzStructuredData *sections, const struct MACH0_(section) * sect) {
+	RzStructuredData *s = rz_structured_data_array_add_map(sections);
+	if (!s) {
+		return false;
 	}
-	ut64 pvaddr = pa2va(bf, 0);
-	cb_printf(cons, "pf.mach0_header @ 0x%08" PFMT64x "\n", pvaddr);
-	cb_printf(cons, "0x%08" PFMT64x "  Magic       0x%x\n", pvaddr, mh->magic);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  CpuType     0x%x\n", pvaddr, mh->cputype);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  CpuSubType  0x%x\n", pvaddr, mh->cpusubtype);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  FileType    0x%x\n", pvaddr, mh->filetype);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  nCmds       %d\n", pvaddr, mh->ncmds);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  sizeOfCmds  %d\n", pvaddr, mh->sizeofcmds);
-	pvaddr += 4;
-	cb_printf(cons, "0x%08" PFMT64x "  Flags       0x%x\n", pvaddr, mh->flags);
-	pvaddr += 4;
-	bool is64 = mh->cputype >> 16;
-
-	ut64 addr = 0x20 - 4;
-	ut32 word = 0;
-	ut8 wordbuf[sizeof(word)];
-#define READWORD() \
-	if (rz_buf_read_at(buf, addr, (ut8 *)wordbuf, 4) != 4) { \
-		eprintf("Invalid address in buffer."); \
-		break; \
-	} \
-	addr += 4; \
-	pvaddr += 4; \
-	word = rz_read_ble32(wordbuf, big_endian);
-
-	if (is64) {
-		addr += 4;
-		pvaddr += 4;
-	}
-	for (n = 0; n < mh->ncmds; n++) {
-		READWORD();
-		ut32 lcType = word;
-		const char *pf_definition = cmd_to_pf_definition(lcType);
-		if (pf_definition) {
-			cb_printf(cons, "pf.%s @ 0x%08" PFMT64x "\n", pf_definition, pvaddr - 4);
-		}
-		cb_printf(cons, "0x%08" PFMT64x "  cmd %7d 0x%x %s\n",
-			pvaddr - 4, n, lcType, cmd_to_string(lcType));
-		READWORD();
-		if (addr > length) {
-			break;
-		}
-		int lcSize = word;
-		word &= 0xFFFFFF;
-		cb_printf(cons, "0x%08" PFMT64x "  cmdsize     %d\n", pvaddr - 4, word);
-		if (lcSize < 1) {
-			eprintf("Invalid size for a load command\n");
-			break;
-		}
-		switch (lcType) {
-		case LC_BUILD_VERSION: {
-			ut32 platform;
-			if (!rz_buf_read_ble32_at(buf, addr, &platform, big_endian)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  platform    %s\n", pvaddr, rz_mach0_platform_to_string(platform));
-
-			ut16 minos1;
-			if (!rz_buf_read_ble16_at(buf, addr + 6, &minos1, big_endian)) {
-				break;
-			}
-			ut8 minos2;
-			if (!rz_buf_read8_at(buf, addr + 5, &minos2)) {
-				break;
-			}
-			ut8 minos3;
-			if (!rz_buf_read8_at(buf, addr + 4, &minos3)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  minos       %d.%d.%d\n", pvaddr + 4, minos1, minos2, minos3);
-
-			ut16 sdk1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &sdk1, big_endian)) {
-				break;
-			}
-			ut8 sdk2;
-			if (!rz_buf_read8_at(buf, addr + 9, &sdk2)) {
-				break;
-			}
-			ut8 sdk3;
-			if (!rz_buf_read8_at(buf, addr + 8, &sdk3)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  sdk         %d.%d.%d\n", pvaddr + 8, sdk1, sdk2, sdk3);
-
-			ut32 ntools;
-			if (!rz_buf_read_ble32_at(buf, addr + 12, &ntools, big_endian)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  ntools      %d\n", pvaddr + 12, ntools);
-
-			ut64 off = 16;
-			while (off < (lcSize - 8) && ntools--) {
-				cb_printf(cons, "pf.mach0_build_version_tool @ 0x%08" PFMT64x "\n", pvaddr + off);
-
-				ut32 tool;
-				if (!rz_buf_read_ble32_at(buf, addr + off, &tool, big_endian)) {
-					break;
-				}
-				cb_printf(cons, "0x%08" PFMT64x "  tool        %s\n", pvaddr + off, rz_mach0_build_version_tool_to_string(tool));
-
-				off += 4;
-				if (off >= (lcSize - 8)) {
-					break;
-				}
-
-				ut16 version1;
-				if (!rz_buf_read_ble16_at(buf, addr + off + 2, &version1, big_endian)) {
-					break;
-				}
-				ut8 version2;
-				if (!rz_buf_read8_at(buf, addr + off + 1, &version2)) {
-					break;
-				}
-				ut8 version3;
-				if (!rz_buf_read8_at(buf, addr + off, &version3)) {
-					break;
-				}
-				cb_printf(cons, "0x%08" PFMT64x "  version     %d.%d.%d\n", pvaddr + off, version1, version2, version3);
-
-				off += 4;
-			}
-			break;
-		}
-		case LC_MAIN: {
-			ut8 data[64] = { 0 };
-			rz_buf_read_at(buf, addr, data, sizeof(data));
+	rz_structured_data_map_add_string_n(s, "SectName", sect->sectname, sizeof(sect->sectname));
+	rz_structured_data_map_add_string_n(s, "SegName", sect->segname, sizeof(sect->segname));
+	rz_structured_data_map_add_unsigned(s, "Addr", sect->addr, true);
+	rz_structured_data_map_add_unsigned(s, "Size", sect->size, true);
+	rz_structured_data_map_add_unsigned(s, "Offset", sect->offset, true);
+	rz_structured_data_map_add_unsigned(s, "Align", sect->align, false);
+	rz_structured_data_map_add_unsigned(s, "RelOff", sect->reloff, true);
+	rz_structured_data_map_add_unsigned(s, "nReloc", sect->nreloc, false);
+	rz_structured_data_map_add_unsigned(s, "Flags", sect->flags, true);
+	rz_structured_data_map_add_unsigned(s, "Reserved1", sect->reserved1, false);
+	rz_structured_data_map_add_unsigned(s, "Reserved2", sect->reserved2, false);
 #if RZ_BIN_MACH064
-			ut64 ep = rz_read_ble64(&data, big_endian);
-			cb_printf(cons, "0x%08" PFMT64x "  entry0      0x%" PFMT64x "\n", pvaddr, ep);
-			ut64 ss = rz_read_ble64(&data[8], big_endian);
-			cb_printf(cons, "0x%08" PFMT64x "  stacksize   0x%" PFMT64x "\n", pvaddr + 8, ss);
-#else
-			ut32 ep = rz_read_ble32(&data, big_endian);
-			cb_printf(cons, "0x%08" PFMT32x "  entry0      0x%" PFMT32x "\n", (ut32)pvaddr, ep);
-			ut32 ss = rz_read_ble32(&data[4], big_endian);
-			cb_printf(cons, "0x%08" PFMT32x "  stacksize   0x%" PFMT32x "\n", (ut32)pvaddr + 4, ss);
+	rz_structured_data_map_add_unsigned(s, "Reserved3", sect->reserved3, false);
 #endif
-		} break;
-		case LC_SYMTAB:
-			break;
-		case LC_ID_DYLIB: { // install_name_tool
-			ut32 str_off;
-			if (!rz_buf_read_ble32_at(buf, addr, &str_off, big_endian)) {
-				break;
-			}
+	return true;
+}
 
-			char *id = rz_buf_get_string(buf, addr + str_off - 8);
-
-			ut16 current1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &current1, big_endian)) {
-				free(id);
-				break;
-			}
-			ut8 current2;
-			if (!rz_buf_read8_at(buf, addr + 9, &current2)) {
-				free(id);
-				break;
-			}
-			ut8 current3;
-			if (!rz_buf_read8_at(buf, addr + 8, &current3)) {
-				free(id);
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  current     %d.%d.%d\n", pvaddr + 8, current1, current2, current3);
-
-			ut16 compat1;
-			if (!rz_buf_read_ble16_at(buf, addr + 14, &compat1, big_endian)) {
-				free(id);
-				break;
-			}
-			ut8 compat2;
-			if (!rz_buf_read8_at(buf, addr + 13, &compat2)) {
-				free(id);
-				break;
-			}
-			ut8 compat3;
-			if (!rz_buf_read8_at(buf, addr + 12, &compat3)) {
-				free(id);
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  compat      %d.%d.%d\n", pvaddr + 12, compat1, compat2, compat3);
-
-			cb_printf(cons, "0x%08" PFMT64x "  id          %s\n",
-				pvaddr + str_off - 8, id ? id : "");
-			free(id);
+/**
+ * \brief Adds the command specific data of \p lc to \p lc_info
+ */
+static bool mach_structure_add_load_command(RzStructuredData *lc_info, const struct mach0_load_command_t *lc) {
+	char tmp[128];
+	switch (lc->cmd) {
+	case LC_SEGMENT:
+	case LC_SEGMENT_64: {
+		const struct MACH0_(segment_command) *seg = &lc->segment.command;
+		rz_structured_data_map_add_string_n(lc_info, "Name", seg->segname, sizeof(seg->segname));
+		rz_structured_data_map_add_unsigned(lc_info, "VmAddr", seg->vmaddr, true);
+		rz_structured_data_map_add_unsigned(lc_info, "VmSize", seg->vmsize, true);
+		rz_structured_data_map_add_unsigned(lc_info, "FileOff", seg->fileoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "FileSize", seg->filesize, true);
+		rz_structured_data_map_add_unsigned(lc_info, "MaxProt", seg->maxprot, true);
+		rz_structured_data_map_add_unsigned(lc_info, "InitProt", seg->initprot, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nSects", seg->nsects, false);
+		rz_structured_data_map_add_unsigned(lc_info, "Flags", seg->flags, true);
+		if (!lc->segment.sections) {
 			break;
 		}
-		case LC_UUID: {
-			ut8 i, uuid[16];
-			rz_buf_read_at(buf, addr, uuid, sizeof(uuid));
-			cb_printf(cons, "0x%08" PFMT64x "  uuid        ", pvaddr);
-			for (i = 0; i < sizeof(uuid); i++) {
-				cb_printf(cons, "%02x", uuid[i]);
-			}
-			cb_printf(cons, "\n");
-		} break;
-		case LC_SEGMENT:
-		case LC_SEGMENT_64: {
-			ut8 name[17] = { 0 };
-			rz_buf_read_at(buf, addr, name, sizeof(name) - 1);
-			cb_printf(cons, "0x%08" PFMT64x "  name        %s\n", pvaddr, name);
-			ut32 nsects;
-			if (!rz_buf_read_ble32_at(buf, addr - 8 + (is64 ? 64 : 48), &nsects, big_endian)) {
-				break;
-			}
-			ut64 off = is64 ? 72 : 56;
-			while (off < lcSize && nsects--) {
-				if (is64) {
-					cb_printf(cons, "pf.mach0_section64 @ 0x%08" PFMT64x "\n", pvaddr - 8 + off);
-					off += 80;
-				} else {
-					cb_printf(cons, "pf.mach0_section @ 0x%08" PFMT64x "\n", pvaddr - 8 + off);
-					off += 68;
-				}
-			}
-		} break;
-		case LC_LOAD_DYLIB:
-		case LC_LOAD_WEAK_DYLIB: {
-			ut32 str_off;
-			if (!rz_buf_read_ble32_at(buf, addr, &str_off, big_endian)) {
-				break;
-			}
-			char *load_dylib = rz_buf_get_string(buf, addr + str_off - 8);
-			ut16 current1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &current1, big_endian)) {
-				free(load_dylib);
-				break;
-			}
-			ut8 current2;
-			if (!rz_buf_read8_at(buf, addr + 9, &current2)) {
-				free(load_dylib);
-				break;
-			}
-			ut8 current3;
-			if (!rz_buf_read8_at(buf, addr + 8, &current3)) {
-				free(load_dylib);
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  current     %d.%d.%d\n", pvaddr + 8, current1, current2, current3);
-			ut16 compat1;
-			if (!rz_buf_read_ble16_at(buf, addr + 14, &compat1, big_endian)) {
-				free(load_dylib);
-				break;
-			}
-			ut8 compat2;
-			if (!rz_buf_read8_at(buf, addr + 13, &compat2)) {
-				free(load_dylib);
-				break;
-			}
-			ut8 compat3;
-			if (!rz_buf_read8_at(buf, addr + 12, &compat3)) {
-				free(load_dylib);
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  compat      %d.%d.%d\n", pvaddr + 12, compat1, compat2, compat3);
-			cb_printf(cons, "0x%08" PFMT64x "  load_dylib  %s\n",
-				pvaddr + str_off - 8, load_dylib ? load_dylib : "");
-			free(load_dylib);
-			break;
+		RzStructuredData *sections = rz_structured_data_map_add_array(lc_info, "Sections");
+		if (!sections) {
+			return false;
 		}
-		case LC_RPATH: {
-			char *rpath = rz_buf_get_string(buf, addr + 4);
-			cb_printf(cons, "0x%08" PFMT64x "  rpath       %s\n",
-				pvaddr + 4, rpath ? rpath : "");
-			free(rpath);
-			break;
-		}
-		case LC_ENCRYPTION_INFO:
-		case LC_ENCRYPTION_INFO_64: {
-			ut32 word;
-			if (!rz_buf_read_ble32_at(buf, addr, &word, big_endian)) {
-				break;
+		const struct MACH0_(section) *sect;
+		rz_vector_foreach (lc->segment.sections, sect) {
+			if (!mach_structure_add_section(sections, sect)) {
+				return false;
 			}
-			cb_printf(cons, "0x%08" PFMT64x "  cryptoff   0x%08x\n", pvaddr, word);
-
-			if (!rz_buf_read_ble32_at(buf, addr + 4, &word, big_endian)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  cryptsize  %d\n", pvaddr + 4, word);
-
-			if (!rz_buf_read_ble32_at(buf, addr + 8, &word, big_endian)) {
-				break;
-			}
-			cb_printf(cons, "0x%08" PFMT64x "  cryptid    %d\n", pvaddr + 8, word);
-			break;
 		}
-		case LC_CODE_SIGNATURE: {
-			ut32 words[2];
-			rz_buf_read_at(buf, addr, (ut8 *)words, sizeof(words));
-			cb_printf(cons, "0x%08" PFMT64x "  dataoff     0x%08x\n", pvaddr, words[0]);
-			cb_printf(cons, "0x%08" PFMT64x "  datasize    %d\n", pvaddr + 4, words[1]);
-			cb_printf(cons, "# wtf mach0.sign %d @ 0x%x\n", words[1], words[0]);
-			break;
-		}
-		}
-		addr += word - 8;
-		pvaddr += word - 8;
+		break;
 	}
-	free(mh);
+	case LC_SYMTAB:
+		rz_structured_data_map_add_unsigned(lc_info, "SymOff", lc->symtab.symoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nSyms", lc->symtab.nsyms, false);
+		rz_structured_data_map_add_unsigned(lc_info, "StrOff", lc->symtab.stroff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "StrSize", lc->symtab.strsize, false);
+		break;
+	case LC_DYSYMTAB: {
+		const struct dysymtab_command *dy = &lc->dysymtab;
+		rz_structured_data_map_add_unsigned(lc_info, "iLocalSym", dy->ilocalsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "nLocalSym", dy->nlocalsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "iExtDefSym", dy->iextdefsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "nExtDefSym", dy->nextdefsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "iUndefSym", dy->iundefsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "nUndefSym", dy->nundefsym, false);
+		rz_structured_data_map_add_unsigned(lc_info, "TocOff", dy->tocoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nToc", dy->ntoc, false);
+		rz_structured_data_map_add_unsigned(lc_info, "ModTabOff", dy->modtaboff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nModTab", dy->nmodtab, false);
+		rz_structured_data_map_add_unsigned(lc_info, "ExtRefSymOff", dy->extrefsymoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nExtRefSyms", dy->nextrefsyms, false);
+		rz_structured_data_map_add_unsigned(lc_info, "IndirectSymOff", dy->indirectsymoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nIndirectSyms", dy->nindirectsyms, false);
+		rz_structured_data_map_add_unsigned(lc_info, "ExtRelOff", dy->extreloff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nExtRel", dy->nextrel, false);
+		rz_structured_data_map_add_unsigned(lc_info, "LocRelOff", dy->locreloff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "nLocRel", dy->nlocrel, false);
+		break;
+	}
+	case LC_ID_DYLIB:
+	case LC_LOAD_DYLIB:
+	case LC_LOAD_WEAK_DYLIB:
+	case LC_REEXPORT_DYLIB:
+	case LC_LAZY_LOAD_DYLIB:
+	case LC_LOAD_UPWARD_DYLIB:
+		rz_structured_data_map_add_string(lc_info, lc->cmd == LC_ID_DYLIB ? "Id" : "LoadDyLib", rz_str_get(lc->dylib.name));
+		rz_structured_data_map_add_unsigned(lc_info, "Timestamp", lc->dylib.dylib.timestamp, false);
+		rz_structured_data_map_add_string(lc_info, "Current", version_to_string(tmp, sizeof(tmp), lc->dylib.dylib.current_version));
+		rz_structured_data_map_add_string(lc_info, "Compat", version_to_string(tmp, sizeof(tmp), lc->dylib.dylib.compatibility_version));
+		break;
+	case LC_LOAD_DYLINKER:
+	case LC_ID_DYLINKER:
+	case LC_DYLD_ENVIRONMENT:
+		rz_structured_data_map_add_string(lc_info, "Name", rz_str_get(lc->dylinker.name));
+		break;
+	case LC_UUID:
+		rz_hex_bin2str(lc->uuid.uuid, sizeof(lc->uuid.uuid), tmp);
+		rz_structured_data_map_add_string(lc_info, "UUID", tmp);
+		break;
+	case LC_RPATH:
+		rz_structured_data_map_add_string(lc_info, "rPath", rz_str_get(lc->rpath.path));
+		break;
+	case LC_ENCRYPTION_INFO:
+	case LC_ENCRYPTION_INFO_64:
+		rz_structured_data_map_add_unsigned(lc_info, "CryptOffset", lc->encryption_info.cryptoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "CryptSize", lc->encryption_info.cryptsize, false);
+		rz_structured_data_map_add_unsigned(lc_info, "CryptId", lc->encryption_info.cryptid, false);
+		break;
+	case LC_CODE_SIGNATURE:
+	case LC_SEGMENT_SPLIT_INFO:
+	case LC_FUNCTION_STARTS:
+	case LC_DATA_IN_CODE:
+	case LC_DYLIB_CODE_SIGN_DRS:
+	case LC_LINKER_OPTIMIZATION_HINT:
+	case LC_DYLD_EXPORTS_TRIE:
+	case LC_DYLD_CHAINED_FIXUPS:
+		rz_structured_data_map_add_unsigned(lc_info, "DataOffset", lc->linkedit.dataoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "DataSize", lc->linkedit.datasize, false);
+		break;
+	case LC_DYLD_INFO:
+	case LC_DYLD_INFO_ONLY: {
+		const struct dyld_info_command *di = &lc->dyld_info;
+		rz_structured_data_map_add_unsigned(lc_info, "RebaseOff", di->rebase_off, true);
+		rz_structured_data_map_add_unsigned(lc_info, "RebaseSize", di->rebase_size, false);
+		rz_structured_data_map_add_unsigned(lc_info, "BindOff", di->bind_off, true);
+		rz_structured_data_map_add_unsigned(lc_info, "BindSize", di->bind_size, false);
+		rz_structured_data_map_add_unsigned(lc_info, "WeakBindOff", di->weak_bind_off, true);
+		rz_structured_data_map_add_unsigned(lc_info, "WeakBindSize", di->weak_bind_size, false);
+		rz_structured_data_map_add_unsigned(lc_info, "LazyBindOff", di->lazy_bind_off, true);
+		rz_structured_data_map_add_unsigned(lc_info, "LazyBindSize", di->lazy_bind_size, false);
+		rz_structured_data_map_add_unsigned(lc_info, "ExportOff", di->export_off, true);
+		rz_structured_data_map_add_unsigned(lc_info, "ExportSize", di->export_size, false);
+		break;
+	}
+	case LC_VERSION_MIN_MACOSX:
+	case LC_VERSION_MIN_IPHONEOS:
+	case LC_VERSION_MIN_TVOS:
+	case LC_VERSION_MIN_WATCHOS:
+		rz_structured_data_map_add_string(lc_info, "Version", version_to_string(tmp, sizeof(tmp), lc->version_min.version));
+		rz_structured_data_map_add_string(lc_info, "SDK", version_to_string(tmp, sizeof(tmp), lc->version_min.sdk));
+		break;
+	case LC_SOURCE_VERSION:
+		rz_structured_data_map_add_string(lc_info, "Version", source_version_to_string(tmp, sizeof(tmp), lc->source_version.version));
+		break;
+	case LC_BUILD_VERSION: {
+		rz_structured_data_map_add_string(lc_info, "Platform", rz_str_get(rz_mach0_platform_to_string(lc->build_version.platform)));
+		rz_structured_data_map_add_string(lc_info, "MinOS", version_to_string(tmp, sizeof(tmp), lc->build_version.minos));
+		rz_structured_data_map_add_string(lc_info, "SDK", version_to_string(tmp, sizeof(tmp), lc->build_version.sdk));
+		rz_structured_data_map_add_unsigned(lc_info, "nTools", lc->build_version.ntools, false);
+		RzStructuredData *build_vers = rz_structured_data_map_add_array(lc_info, "BuildVersionTool");
+		if (!build_vers) {
+			return false;
+		}
+		const struct mach0_build_tool_t *tool;
+		rz_vector_foreach (lc->build_version.tools, tool) {
+			RzStructuredData *build = rz_structured_data_array_add_map(build_vers);
+			if (!build) {
+				return false;
+			}
+			rz_structured_data_map_add_string(build, "Tool", rz_str_get(rz_mach0_build_version_tool_to_string(tool->tool)));
+			if (tool->has_version) {
+				rz_structured_data_map_add_string(build, "Version", version_to_string(tmp, sizeof(tmp), tool->version));
+			}
+		}
+		break;
+	}
+	case LC_MAIN:
+		rz_structured_data_map_add_unsigned(lc_info, "Entry", lc->entry_point.entryoff, true);
+		rz_structured_data_map_add_unsigned(lc_info, "StackSize", lc->entry_point.stacksize, false);
+		break;
+	case LC_THREAD:
+	case LC_UNIXTHREAD:
+		rz_structured_data_map_add_unsigned(lc_info, "Flavor", lc->thread.flavor, false);
+		rz_structured_data_map_add_unsigned(lc_info, "Count", lc->thread.count, false);
+		break;
+	default:
+		break;
+	}
+	return true;
 }
 
 RzStructuredData *MACH0_(mach_structure)(RzBinFile *bf) {
 	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
 
-	RzBuffer *buf = bf->buf;
-	ut64 length = rz_buf_size(buf);
-	bool big_endian;
-
-	struct MACH0_(mach_header) *mh = MACH0_(get_hdr)(buf, &big_endian);
-	if (!mh) {
-		return NULL;
-	}
-
-	ut64 addr = 0x20 - 4;
-	ut32 word = 0;
-	char tmp[256] = { 0 };
-
-	bool is_64bit = mh->cputype >> 16;
+	const struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+	const struct MACH0_(mach_header) *mh = &bin->hdr;
 
 	RzStructuredData *info = rz_structured_data_new_map();
 	if (!info) {
@@ -3440,443 +3728,108 @@ RzStructuredData *MACH0_(mach_structure)(RzBinFile *bf) {
 	RzStructuredData *mach0 = rz_structured_data_map_add_map(info, "mach0");
 #endif
 	if (!mach0) {
-		rz_structured_data_free(info);
-		return NULL;
+		goto fail;
 	}
 
 	rz_structured_data_map_add_unsigned(mach0, "Magic", mh->magic, true);
-	switch (mh->cputype) {
-	case CPU_TYPE_VAX:
-		rz_structured_data_map_add_string(mach0, "CpuType", "vax");
-		break;
-	case CPU_TYPE_MC680x0:
-		rz_structured_data_map_add_string(mach0, "CpuType", "m68k");
-		break;
-	case CPU_TYPE_X86:
-		rz_structured_data_map_add_string(mach0, "CpuType", "x86");
-		break;
-	case CPU_TYPE_X86_64:
-		rz_structured_data_map_add_string(mach0, "CpuType", "x86_64");
-		break;
-	case CPU_TYPE_MIPS:
-		rz_structured_data_map_add_string(mach0, "CpuType", "mips");
-		break;
-	case CPU_TYPE_MC98000:
-		rz_structured_data_map_add_string(mach0, "CpuType", "mc98000");
-		break;
-	case CPU_TYPE_HPPA:
-		rz_structured_data_map_add_string(mach0, "CpuType", "HPPA");
-		break;
-	case CPU_TYPE_ARM:
-		rz_structured_data_map_add_string(mach0, "CpuType", "arm");
-		break;
-	case CPU_TYPE_ARM64:
-		rz_structured_data_map_add_string(mach0, "CpuType", "arm64");
-		break;
-	case CPU_TYPE_ARM64_32:
-		rz_structured_data_map_add_string(mach0, "CpuType", "arm64_32");
-		break;
-	case CPU_TYPE_MC88000:
-		rz_structured_data_map_add_string(mach0, "CpuType", "mc88000");
-		break;
-	case CPU_TYPE_SPARC:
-		rz_structured_data_map_add_string(mach0, "CpuType", "sparc");
-		break;
-	case CPU_TYPE_I860:
-		rz_structured_data_map_add_string(mach0, "CpuType", "i860");
-		break;
-	case CPU_TYPE_POWERPC:
-		rz_structured_data_map_add_string(mach0, "CpuType", "ppc");
-		break;
-	case CPU_TYPE_POWERPC64:
-		rz_structured_data_map_add_string(mach0, "CpuType", "ppc64");
-		break;
-	default:
+	const char *cputype = cputype_to_string(mh->cputype);
+	if (cputype) {
+		rz_structured_data_map_add_string(mach0, "CpuType", cputype);
+	} else {
 		rz_structured_data_map_add_unsigned(mach0, "CpuType", mh->cputype, true);
-		break;
 	}
-
 	rz_structured_data_map_add_unsigned(mach0, "CpuSubType", mh->cpusubtype, true);
 	rz_structured_data_map_add_unsigned(mach0, "FileType", mh->filetype, true);
 	rz_structured_data_map_add_unsigned(mach0, "nCmds", mh->ncmds, false);
 	rz_structured_data_map_add_unsigned(mach0, "sizeOfCmds", mh->sizeofcmds, false);
 	rz_structured_data_map_add_unsigned(mach0, "Flags", mh->flags, true);
-
-#define MACH0_READ_WORD_HERE() \
-	do { \
-		if (!rz_buf_read_ble32_offset(buf, &addr, &word, big_endian)) { \
-			break; \
-		} \
-	} while (0)
-
-	if (is_64bit) {
-		addr += 4;
-	}
+#if RZ_BIN_MACH064
+	rz_structured_data_map_add_unsigned(mach0, "Reserved", mh->reserved, true);
+#endif
 
 	if (mh->ncmds < 1) {
-		free(mh);
 		return info;
 	}
 
 	RzStructuredData *lcmds = rz_structured_data_map_add_array(mach0, "LoadCommands");
 	if (!lcmds) {
-		rz_structured_data_free(info);
-		return NULL;
+		goto fail;
 	}
 
-	for (ut32 n = 0; n < mh->ncmds; n++) {
-		MACH0_READ_WORD_HERE();
-		ut32 lcType = word;
-
+	const struct mach0_load_command_t *lc;
+	rz_vector_foreach (&bin->load_commands, lc) {
 		RzStructuredData *lc_info = rz_structured_data_array_add_map(lcmds);
 		if (!lc_info) {
-			rz_warn_if_reached();
-			rz_structured_data_free(info);
-			return NULL;
+			goto fail;
 		}
 
-		const char *lc_name = cmd_to_string(lcType);
+		const char *lc_name = cmd_to_string(lc->cmd);
 		if (RZ_STR_ISNOTEMPTY(lc_name)) {
 			rz_structured_data_map_add_string(lc_info, "LcType", lc_name);
 		} else {
-			rz_structured_data_map_add_unsigned(lc_info, "LcType", lcType, true);
+			rz_structured_data_map_add_unsigned(lc_info, "LcType", lc->cmd, true);
 		}
+		rz_structured_data_map_add_unsigned(lc_info, "Offset", lc->offset, true);
+		rz_structured_data_map_add_unsigned(lc_info, "CmdSize", lc->cmdsize, false);
 
-		MACH0_READ_WORD_HERE();
-		if (addr > length) {
-			break;
-		}
-
-		int lcSize = word;
-		word &= 0xFFFFFF;
-		if (lcSize < 1) {
+		if (lc->cmdsize < 1) {
 			RZ_LOG_ERROR("Invalid size for a load command\n");
 			break;
 		}
-		rz_structured_data_map_add_unsigned(lc_info, "CmdSize", word, false);
-
-		switch (lcType) {
-		case LC_BUILD_VERSION: {
-			ut32 platform;
-			if (!rz_buf_read_ble32_at(buf, addr, &platform, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_string(lc_info, "Platform", rz_mach0_platform_to_string(platform));
-
-			ut16 minos1;
-			if (!rz_buf_read_ble16_at(buf, addr + 6, &minos1, big_endian)) {
-				break;
-			}
-			ut8 minos2;
-			if (!rz_buf_read8_at(buf, addr + 5, &minos2)) {
-				break;
-			}
-			ut8 minos3;
-			if (!rz_buf_read8_at(buf, addr + 4, &minos3)) {
-				break;
-			}
-			rz_strf(tmp, "%d.%d.%d", minos1, minos2, minos3);
-			rz_structured_data_map_add_string(lc_info, "MinOS", tmp);
-
-			ut16 sdk1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &sdk1, big_endian)) {
-				break;
-			}
-			ut8 sdk2;
-			if (!rz_buf_read8_at(buf, addr + 9, &sdk2)) {
-				break;
-			}
-			ut8 sdk3;
-			if (!rz_buf_read8_at(buf, addr + 8, &sdk3)) {
-				break;
-			}
-			rz_strf(tmp, "%d.%d.%d", sdk1, sdk2, sdk3);
-			rz_structured_data_map_add_string(lc_info, "SDK", tmp);
-
-			ut32 ntools;
-			if (!rz_buf_read_ble32_at(buf, addr + 12, &ntools, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "nTools", ntools, false);
-
-			RzStructuredData *build_vers = rz_structured_data_map_add_array(lc_info, "BuildVersionTool");
-			if (!build_vers) {
-				rz_warn_if_reached();
-				rz_structured_data_free(info);
-				return NULL;
-			}
-
-			ut64 off = 16;
-			while (off < (lcSize - 8) && ntools--) {
-				RzStructuredData *build = rz_structured_data_array_add_map(build_vers);
-				if (!build) {
-					rz_warn_if_reached();
-					rz_structured_data_free(info);
-					return NULL;
-				}
-
-				ut32 tool;
-				if (!rz_buf_read_ble32_at(buf, addr + off, &tool, big_endian)) {
-					break;
-				}
-				rz_structured_data_map_add_string(build, "Tool", rz_mach0_build_version_tool_to_string(tool));
-
-				off += 4;
-				if (off >= (lcSize - 8)) {
-					break;
-				}
-
-				ut16 version1;
-				if (!rz_buf_read_ble16_at(buf, addr + off + 2, &version1, big_endian)) {
-					break;
-				}
-				ut8 version2;
-				if (!rz_buf_read8_at(buf, addr + off + 1, &version2)) {
-					break;
-				}
-				ut8 version3;
-				if (!rz_buf_read8_at(buf, addr + off, &version3)) {
-					break;
-				}
-
-				rz_strf(tmp, "%d.%d.%d", version1, version2, version3);
-				rz_structured_data_map_add_string(build, "Version", tmp);
-
-				off += 4;
-			}
-			break;
+		if (lc->has_data && !mach_structure_add_load_command(lc_info, lc)) {
+			goto fail;
 		}
-		case LC_MAIN: {
-			ut8 data[64] = { 0 };
-			rz_buf_read_at(buf, addr, data, sizeof(data));
-#if RZ_BIN_MACH064
-			ut64 ep = rz_read_ble64(&data, big_endian);
-			ut64 ss = rz_read_ble64(&data[8], big_endian);
-#else
-			ut32 ep = rz_read_ble32(&data, big_endian);
-			ut32 ss = rz_read_ble32(&data[4], big_endian);
-#endif
-			rz_structured_data_map_add_unsigned(lc_info, "Entry", ep, true);
-			rz_structured_data_map_add_unsigned(lc_info, "StackSize", ss, false);
-		} break;
-		case LC_SYMTAB:
-			break;
-		case LC_ID_DYLIB: { // install_name_tool
-			ut32 str_off;
-			if (!rz_buf_read_ble32_at(buf, addr, &str_off, big_endian)) {
-				break;
-			}
-
-			char *id = rz_buf_get_string(buf, addr + str_off - 8);
-			if (RZ_STR_ISNOTEMPTY(id)) {
-				rz_structured_data_map_add_string(lc_info, "Id", id);
-			}
-			free(id);
-
-			ut16 current1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &current1, big_endian)) {
-				break;
-			}
-			ut8 current2;
-			if (!rz_buf_read8_at(buf, addr + 9, &current2)) {
-				break;
-			}
-			ut8 current3;
-			if (!rz_buf_read8_at(buf, addr + 8, &current3)) {
-				break;
-			}
-			rz_strf(tmp, "%d.%d.%d", current1, current2, current3);
-			rz_structured_data_map_add_string(lc_info, "Current", tmp);
-
-			ut16 compat1;
-			if (!rz_buf_read_ble16_at(buf, addr + 14, &compat1, big_endian)) {
-				break;
-			}
-			ut8 compat2;
-			if (!rz_buf_read8_at(buf, addr + 13, &compat2)) {
-				break;
-			}
-			ut8 compat3;
-			if (!rz_buf_read8_at(buf, addr + 12, &compat3)) {
-				break;
-			}
-
-			rz_strf(tmp, "%d.%d.%d", compat1, compat2, compat3);
-			rz_structured_data_map_add_string(lc_info, "Compat", tmp);
-
-			break;
-		}
-		case LC_UUID: {
-			ut8 uuid[16];
-			if (rz_buf_read_at(buf, addr, uuid, sizeof(uuid)) != sizeof(uuid)) {
-				break;
-			}
-
-			rz_hex_bin2str(uuid, sizeof(uuid), tmp);
-			rz_structured_data_map_add_string(lc_info, "UUID", tmp);
-		} break;
-		case LC_SEGMENT:
-		case LC_SEGMENT_64: {
-			char name[17] = { 0 };
-			rz_buf_read_at(buf, addr, (ut8 *)name, sizeof(name) - 1);
-			rz_structured_data_map_add_string(lc_info, "Name", name);
-
-			ut32 nsects;
-			if (!rz_buf_read_ble32_at(buf, addr - 8 + (is_64bit ? 64 : 48), &nsects, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "nSects", nsects, false);
-		} break;
-		case LC_LOAD_DYLIB:
-		case LC_LOAD_WEAK_DYLIB: {
-			ut32 str_off;
-			if (!rz_buf_read_ble32_at(buf, addr, &str_off, big_endian)) {
-				break;
-			}
-
-			char *load_dylib = rz_buf_get_string(buf, addr + str_off - 8);
-			if (RZ_STR_ISNOTEMPTY(load_dylib)) {
-				rz_structured_data_map_add_string(lc_info, "LoadDyLib", load_dylib);
-			}
-			free(load_dylib);
-
-			ut16 current1;
-			if (!rz_buf_read_ble16_at(buf, addr + 10, &current1, big_endian)) {
-				break;
-			}
-			ut8 current2;
-			if (!rz_buf_read8_at(buf, addr + 9, &current2)) {
-				break;
-			}
-			ut8 current3;
-			if (!rz_buf_read8_at(buf, addr + 8, &current3)) {
-				break;
-			}
-			rz_strf(tmp, "%d.%d.%d", current1, current2, current3);
-			rz_structured_data_map_add_string(lc_info, "Current", tmp);
-
-			ut16 compat1;
-			if (!rz_buf_read_ble16_at(buf, addr + 14, &compat1, big_endian)) {
-				break;
-			}
-			ut8 compat2;
-			if (!rz_buf_read8_at(buf, addr + 13, &compat2)) {
-				break;
-			}
-			ut8 compat3;
-			if (!rz_buf_read8_at(buf, addr + 12, &compat3)) {
-				break;
-			}
-			rz_strf(tmp, "%d.%d.%d", compat1, compat2, compat3);
-			rz_structured_data_map_add_string(lc_info, "Compat", tmp);
-			break;
-		}
-		case LC_RPATH: {
-			char *rpath = rz_buf_get_string(buf, addr + 4);
-			if (RZ_STR_ISNOTEMPTY(rpath)) {
-				rz_structured_data_map_add_string(lc_info, "rPath", rpath);
-			}
-			free(rpath);
-			break;
-		}
-		case LC_ENCRYPTION_INFO:
-		case LC_ENCRYPTION_INFO_64: {
-			ut32 word;
-			if (!rz_buf_read_ble32_at(buf, addr, &word, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "CryptOffset", word, true);
-
-			if (!rz_buf_read_ble32_at(buf, addr + 4, &word, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "CryptSize", word, false);
-
-			if (!rz_buf_read_ble32_at(buf, addr + 8, &word, big_endian)) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "CryptId", word, false);
-			break;
-		}
-		case LC_CODE_SIGNATURE: {
-			ut32 words[2];
-			if (!rz_buf_read_at(buf, addr, (ut8 *)words, sizeof(words))) {
-				break;
-			}
-			rz_structured_data_map_add_unsigned(lc_info, "DataOffset", words[0], true);
-			rz_structured_data_map_add_unsigned(lc_info, "DataSize", words[1], false);
-			break;
-		}
-		}
-		addr += word - 8;
 	}
 
-	free(mh);
-
 	return info;
+
+fail:
+	rz_warn_if_reached();
+	rz_structured_data_free(info);
+	return NULL;
 }
 
 RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(RzBinFile *bf) {
-	RzBuffer *buf = bf->buf;
-	ut64 length = rz_buf_size(buf);
-	bool big_endian;
-	struct MACH0_(mach_header) *mh = MACH0_(get_hdr)(buf, &big_endian);
-	if (!mh) {
-		return NULL;
-	}
+	rz_return_val_if_fail(bf && bf->o && bf->o->bin_obj, NULL);
+	const struct MACH0_(obj_t) *bin = bf->o->bin_obj;
+	const ut64 length = bin->size;
 	RzPVector *ret = rz_pvector_new((RzPVectorFree)rz_bin_field_free);
 	if (!ret) {
-		free(mh);
 		return NULL;
 	}
-	ut64 addr = pa2va(bf, 0);
-	ut64 paddr = 0;
-
-	rz_pvector_push(ret, rz_bin_field_new(addr, addr, 1, "header", "mach0_header", "mach0_header", true));
-	addr += 0x20 - 4;
-	paddr += 0x20 - 4;
-	bool is64 = mh->cputype >> 16;
-	if (is64) {
-		addr += 4;
-		paddr += 4;
-	}
-
-	int n;
+	const ut64 base = pa2va(bf, 0);
 	char tmpbuf[128];
-	for (n = 0; n < mh->ncmds; n++) {
-		ut32 lcType;
-		if (!rz_buf_read_ble32_at(buf, paddr, &lcType, big_endian)) {
+
+	rz_pvector_push(ret, rz_bin_field_new(base, base, 1, "header", "mach0_header", "mach0_header", true));
+
+	size_t n = 0;
+	const struct mach0_load_command_t *lc;
+	rz_vector_foreach (&bin->load_commands, lc) {
+		const ut64 paddr = lc->offset;
+		const ut64 addr = base + paddr;
+		if (paddr + sizeof(struct load_command) > length) {
 			break;
 		}
-		ut32 word;
-		if (!rz_buf_read_ble32_at(buf, paddr + 4, &word, big_endian)) {
-			break;
-		}
-		if (paddr + 8 > length) {
-			break;
-		}
-		ut32 lcSize = word;
-		word &= 0xFFFFFF;
-		if (lcSize < 1) {
+		if (lc->cmdsize < 1) {
 			eprintf("Invalid size for a load command\n");
 			break;
 		}
-		if (word == 0) {
+		if (!(lc->cmdsize & 0xFFFFFF)) {
 			break;
 		}
-		const char *pf_definition = cmd_to_pf_definition(lcType);
+		const char *pf_definition = cmd_to_pf_definition(lc->cmd);
 		if (pf_definition) {
-			rz_pvector_push(ret, rz_bin_field_new(addr, addr, 1, rz_strf(tmpbuf, "load_command_%d_%s", n, cmd_to_string(lcType)), pf_definition, pf_definition, true));
+			rz_pvector_push(ret, rz_bin_field_new(addr, addr, 1, rz_strf(tmpbuf, "load_command_%zu_%s", n, cmd_to_string(lc->cmd)), pf_definition, pf_definition, true));
 		}
-		switch (lcType) {
+		switch (lc->cmd) {
 		case LC_BUILD_VERSION: {
-			ut32 ntools;
-			if (!rz_buf_read_ble32_at(buf, paddr + 20, &ntools, big_endian)) {
+			if (!lc->has_data) {
 				break;
 			}
+			ut32 ntools = lc->build_version.ntools;
 			ut64 off = 24;
 			int j = 0;
-			while (off < lcSize && ntools--) {
+			while (off < lc->cmdsize && ntools--) {
 				rz_pvector_push(ret, rz_bin_field_new(addr + off, addr + off, 1, rz_strf(tmpbuf, "tool_%d", j++), "mach0_build_version_tool", "mach0_build_version_tool", true));
 				off += 8;
 			}
@@ -3884,76 +3837,53 @@ RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(RzBinFile *bf) {
 		}
 		case LC_SEGMENT:
 		case LC_SEGMENT_64: {
-			ut32 nsects;
-			if (!rz_buf_read_ble32_at(buf, addr + (is64 ? 64 : 48), &nsects, big_endian)) {
+			if (!lc->has_data || !lc->segment.sections) {
 				break;
 			}
-			ut64 off = is64 ? 72 : 56;
-			size_t i, j = 0;
-			for (i = 0; i < nsects && (addr + off) < length && off < lcSize; i++) {
-				const char *sname = is64 ? "mach0_section64" : "mach0_section";
-				RzBinField *f = rz_bin_field_new(addr + off, addr + off, 1,
-					rz_strf(tmpbuf, "section_%zu", j++), sname, sname, true);
-				rz_pvector_push(ret, f);
-				off += is64 ? 80 : 68;
+#if RZ_BIN_MACH064
+			const char *sname = "mach0_section64";
+#else
+			const char *sname = "mach0_section";
+#endif
+			ut64 off = MACH0_SEGMENT_COMMAND_SIZE;
+			size_t j;
+			for (j = 0; j < rz_vector_len(lc->segment.sections); j++) {
+				rz_pvector_push(ret, rz_bin_field_new(addr + off, addr + off, 1, rz_strf(tmpbuf, "section_%zu", j), sname, sname, true));
+				off += MACH0_SECTION_SIZE;
 			}
 			break;
+		}
 		default:
 			// TODO
 			break;
 		}
-		}
-		addr += word;
-		paddr += word;
+		n++;
 	}
-	free(mh);
 	return ret;
 }
 
 struct MACH0_(mach_header) * MACH0_(get_hdr)(RzBuffer *buf, RZ_NULLABLE RZ_OUT bool *is_big_endian) {
-	ut8 magicbytes[sizeof(ut32)] = { 0 };
-	ut8 machohdrbytes[sizeof(struct MACH0_(mach_header))] = { 0 };
-	int len;
 	struct MACH0_(mach_header) *macho_hdr = RZ_NEW0(struct MACH0_(mach_header));
 	bool big_endian = false;
 	if (!macho_hdr) {
 		return NULL;
 	}
-	if (rz_buf_read_at(buf, 0, magicbytes, 4) < 1) {
+	ut32 magic = 0;
+	ut64 offset = 0;
+	if (!rz_buf_read_le32_offset(buf, &offset, &magic)) {
 		free(macho_hdr);
-		return false;
+		return NULL;
 	}
-
-	if (rz_read_le32(magicbytes) == 0xfeedface) {
+	if (!mach0_parse_magic(buf, 0, &big_endian)) {
 		big_endian = false;
-	} else if (rz_read_be32(magicbytes) == 0xfeedface) {
-		big_endian = true;
-	} else if (rz_read_le32(magicbytes) == FAT_MAGIC) {
-		big_endian = false;
-	} else if (rz_read_be32(magicbytes) == FAT_MAGIC) {
-		big_endian = true;
-	} else if (rz_read_le32(magicbytes) == 0xfeedfacf) {
-		big_endian = false;
-	} else if (rz_read_be32(magicbytes) == 0xfeedfacf) {
-		big_endian = true;
 	}
 	if (is_big_endian) {
 		*is_big_endian = big_endian;
 	}
-	len = rz_buf_read_at(buf, 0, machohdrbytes, sizeof(machohdrbytes));
-	if (len != sizeof(struct MACH0_(mach_header))) {
+	offset = 0;
+	if (!mach0_init_mach_header(buf, &offset, macho_hdr, big_endian)) {
 		free(macho_hdr);
 		return NULL;
 	}
-	macho_hdr->magic = rz_read_ble(&machohdrbytes[0], big_endian, 32);
-	macho_hdr->cputype = rz_read_ble(&machohdrbytes[4], big_endian, 32);
-	macho_hdr->cpusubtype = rz_read_ble(&machohdrbytes[8], big_endian, 32);
-	macho_hdr->filetype = rz_read_ble(&machohdrbytes[12], big_endian, 32);
-	macho_hdr->ncmds = rz_read_ble(&machohdrbytes[16], big_endian, 32);
-	macho_hdr->sizeofcmds = rz_read_ble(&machohdrbytes[20], big_endian, 32);
-	macho_hdr->flags = rz_read_ble(&machohdrbytes[24], big_endian, 32);
-#if RZ_BIN_MACH064
-	macho_hdr->reserved = rz_read_ble(&machohdrbytes[28], big_endian, 32);
-#endif
 	return macho_hdr;
 }

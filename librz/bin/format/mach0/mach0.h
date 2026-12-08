@@ -144,6 +144,77 @@ struct mach0_chained_fixup_t {
 	ut32 bind_ordinal; ///< if is_bind, the ordinal of the chained import
 };
 
+/**
+ * \brief Tool entry of a LC_BUILD_VERSION load command
+ */
+struct mach0_build_tool_t {
+	ut32 tool;
+	ut32 version;
+	bool has_version; ///< false when the load command is too small to contain the version
+};
+
+/**
+ * \brief Load command as parsed from the binary.
+ *
+ * The command specific data is valid only when `has_data` is true
+ * and the field of the union to use depends on `cmd`.
+ */
+struct mach0_load_command_t {
+	ut64 offset; ///< physical offset of the load command
+	ut32 cmd;
+	ut32 cmdsize;
+	bool is_valid; ///< false when cmdsize is invalid; this is always the last parsed load command
+	bool has_data; ///< true when the command specific data below has been parsed
+	union {
+		struct {
+			ut32 platform;
+			ut32 minos;
+			ut32 sdk;
+			ut32 ntools;
+			RzVector /*<struct mach0_build_tool_t>*/ *tools;
+		} build_version; ///< LC_BUILD_VERSION
+		struct entry_point_command entry_point; ///< LC_MAIN
+		struct {
+			struct dylib dylib;
+			char *name;
+		} dylib; ///< LC_ID_DYLIB, LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB
+		struct {
+			struct dylinker_command command;
+			char *name;
+		} dylinker; ///< LC_LOAD_DYLINKER, LC_ID_DYLINKER, LC_DYLD_ENVIRONMENT
+		struct uuid_command uuid; ///< LC_UUID
+		struct {
+			struct MACH0_(segment_command) command;
+			RzVector /*<struct MACH0_(section)>*/ *sections; ///< NULL when cmdsize does not match nsects
+		} segment; ///< LC_SEGMENT, LC_SEGMENT_64
+		struct {
+			struct rpath_command command;
+			char *path;
+		} rpath; ///< LC_RPATH
+		struct encryption_info_command encryption_info; ///< LC_ENCRYPTION_INFO, LC_ENCRYPTION_INFO_64
+		struct linkedit_data_command linkedit; ///< all the commands using struct linkedit_data_command
+		struct symtab_command symtab; ///< LC_SYMTAB
+		struct dysymtab_command dysymtab; ///< LC_DYSYMTAB
+		struct dyld_info_command dyld_info; ///< LC_DYLD_INFO, LC_DYLD_INFO_ONLY
+		struct version_min_command version_min; ///< LC_VERSION_MIN_*
+		struct source_version_command source_version; ///< LC_SOURCE_VERSION
+		struct {
+			struct thread_command command;
+			ut32 flavor;
+			ut32 count;
+		} thread; ///< LC_THREAD, LC_UNIXTHREAD
+	};
+};
+
+/**
+ * \brief Entry of the exports trie (LC_DYLD_INFO)
+ */
+struct mach0_export_t {
+	char *name;
+	ut64 flags;
+	ut64 offset; ///< physical offset of the export (or of its resolver)
+};
+
 typedef void (*mach0_import_foreach_cb)(RZ_NONNULL RZ_OWN char *name, int ord, void *user);
 typedef void (*mach0_chained_fixup_foreach_cb)(struct mach0_chained_fixup_t *fixup, void *user);
 
@@ -210,8 +281,15 @@ struct MACH0_(obj_t) {
 	int func_size;
 	void *user;
 	ut64 (*va2pa)(ut64 p, ut32 *offset, ut32 *left, RzBinFile *bf);
-	struct symbol_t *symbols;
+	struct symbol_t *symbols; ///< lazily converted from symtab and exports, use only MACH0_(get_symbols)()
 	ut64 main_addr;
+
+	RzVector /*<struct mach0_load_command_t>*/ load_commands; ///< all the load commands as parsed
+	RzVector /*<struct mach0_export_t>*/ exports; ///< exports trie entries
+	size_t exports_count; ///< number of exports declared by the trie (can be bigger than exports length on malformed tries)
+	struct addr_t entrypoint;
+	bool has_entrypoint;
+	ut64 main_fallback; ///< main address detected via the x86 heuristic, used when LC_MAIN points to 0
 
 	RzPVector /*<RzBinSection *>*/ *sections_cache;
 	RzSkipList /* struct reloc_t * */ *relocs; ///< lazily loaded, use only MACH0_(get_relocs)() to access this
@@ -230,7 +308,7 @@ struct MACH0_(obj_t) {
 void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, RzBinFile *bf);
 struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * options);
 void *MACH0_(mach0_free)(struct MACH0_(obj_t) * bin);
-struct section_t *MACH0_(get_sections)(struct MACH0_(obj_t) * bin);
+struct section_t *MACH0_(get_sections)(const struct MACH0_(obj_t) * bin);
 char *MACH0_(section_type_to_string)(ut64 type);
 RzList /*<char *>*/ *MACH0_(section_flag_to_rzlist)(ut64 flag);
 RzPVector /*<RzBinVirtualFile *>*/ *MACH0_(get_virtual_files)(RzBinFile *bf);
@@ -242,32 +320,32 @@ void MACH0_(pull_symbols)(struct MACH0_(obj_t) * mo, RzBinSymbolCallback cb, voi
 void MACH0_(imports_foreach)(struct MACH0_(obj_t) * bin, mach0_import_foreach_cb cb, void *user);
 size_t MACH0_(imports_count)(struct MACH0_(obj_t) * bin);
 RZ_BORROW RzSkipList /* struct reloc_t * */ *MACH0_(get_relocs)(struct MACH0_(obj_t) * bin);
-struct addr_t *MACH0_(get_entrypoint)(struct MACH0_(obj_t) * bin);
-struct lib_t *MACH0_(get_libs)(struct MACH0_(obj_t) * bin);
-ut64 MACH0_(get_baddr)(struct MACH0_(obj_t) * bin);
-char *MACH0_(get_class)(struct MACH0_(obj_t) * bin);
-int MACH0_(get_bits)(struct MACH0_(obj_t) * bin);
+struct addr_t *MACH0_(get_entrypoint)(const struct MACH0_(obj_t) * bin);
+struct lib_t *MACH0_(get_libs)(const struct MACH0_(obj_t) * bin);
+ut64 MACH0_(get_baddr)(const struct MACH0_(obj_t) * bin);
+char *MACH0_(get_class)(const struct MACH0_(obj_t) * bin);
+int MACH0_(get_bits)(const struct MACH0_(obj_t) * bin);
 bool MACH0_(is_big_endian)(RZ_NONNULL RzBuffer *buf);
-bool MACH0_(is_pie)(struct MACH0_(obj_t) * bin);
-bool MACH0_(has_nx)(struct MACH0_(obj_t) * bin);
-bool MACH0_(has_ptr_auth)(struct MACH0_(obj_t) * bin);
-HtSS *MACH0_(get_security)(struct MACH0_(obj_t) * bin);
-const char *MACH0_(get_intrp)(struct MACH0_(obj_t) * bin);
-const char *MACH0_(get_platform)(struct MACH0_(obj_t) * bin);
-const char *MACH0_(get_cputype)(struct MACH0_(obj_t) * bin);
-char *MACH0_(get_cpusubtype)(struct MACH0_(obj_t) * bin);
-char *MACH0_(get_cpusubtype_from_hdr)(struct MACH0_(mach_header) * hdr);
-char *MACH0_(get_filetype)(struct MACH0_(obj_t) * bin);
-char *MACH0_(get_filetype_from_hdr)(struct MACH0_(mach_header) * hdr);
+bool MACH0_(is_pie)(const struct MACH0_(obj_t) * bin);
+bool MACH0_(has_nx)(const struct MACH0_(obj_t) * bin);
+bool MACH0_(has_ptr_auth)(const struct MACH0_(obj_t) * bin);
+HtSS *MACH0_(get_security)(const struct MACH0_(obj_t) * bin);
+const char *MACH0_(get_intrp)(const struct MACH0_(obj_t) * bin);
+const char *MACH0_(get_platform)(const struct MACH0_(obj_t) * bin);
+const char *MACH0_(get_cputype)(const struct MACH0_(obj_t) * bin);
+char *MACH0_(get_cpusubtype)(const struct MACH0_(obj_t) * bin);
+char *MACH0_(get_cpusubtype_from_hdr)(const struct MACH0_(mach_header) * hdr);
+char *MACH0_(get_filetype)(const struct MACH0_(obj_t) * bin);
+char *MACH0_(get_filetype_from_hdr)(const struct MACH0_(mach_header) * hdr);
 ut64 MACH0_(get_main)(struct MACH0_(obj_t) * bin);
-const char *MACH0_(get_cputype_from_hdr)(struct MACH0_(mach_header) * hdr);
-int MACH0_(get_bits_from_hdr)(struct MACH0_(mach_header) * hdr);
+const char *MACH0_(get_cputype_from_hdr)(const struct MACH0_(mach_header) * hdr);
+int MACH0_(get_bits_from_hdr)(const struct MACH0_(mach_header) * hdr);
 struct MACH0_(mach_header) * MACH0_(get_hdr)(RzBuffer *buf, RZ_NULLABLE RZ_OUT bool *is_big_endian);
 RzStructuredData *MACH0_(mach_structure)(RzBinFile *bf);
 RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(RzBinFile *bf);
-RZ_API RZ_OWN char *MACH0_(get_name)(struct MACH0_(obj_t) * mo, ut32 stridx, bool filter);
-RZ_API ut64 MACH0_(paddr_to_vaddr)(struct MACH0_(obj_t) * bin, ut64 offset);
-RZ_API ut64 MACH0_(vaddr_to_paddr)(struct MACH0_(obj_t) * bin, ut64 addr);
+RZ_API RZ_OWN char *MACH0_(get_name)(const struct MACH0_(obj_t) * mo, ut32 stridx, bool filter);
+RZ_API ut64 MACH0_(paddr_to_vaddr)(const struct MACH0_(obj_t) * bin, ut64 offset);
+RZ_API ut64 MACH0_(vaddr_to_paddr)(const struct MACH0_(obj_t) * bin, ut64 addr);
 
 RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, ut32 offset, ut32 size);
 RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t) * bin);
