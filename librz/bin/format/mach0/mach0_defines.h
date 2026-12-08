@@ -1716,27 +1716,12 @@ struct dyld_chained_import {
 		name_offset : 23;
 };
 
-static inline void dyld_chained_import_read(struct dyld_chained_import *dst, ut8 *data) {
-	ut32 raw_val = rz_read_le32(data);
-	READ_BITS(dst->lib_ordinal, 8);
-	READ_BITS(dst->weak_import, 1);
-	READ_BITS(dst->name_offset, 23);
-}
-
 struct dyld_chained_import_addend {
 	ut32 lib_ordinal : 8,
 		weak_import : 1,
 		name_offset : 23;
 	st32 addend;
 };
-
-static inline void dyld_chained_import_addend_read(struct dyld_chained_import_addend *dst, ut8 *data) {
-	ut32 raw_val = rz_read_le32(data);
-	READ_BITS(dst->lib_ordinal, 8);
-	READ_BITS(dst->weak_import, 1);
-	READ_BITS(dst->name_offset, 23);
-	dst->addend = rz_read_at_le32(data, 4);
-}
 
 struct dyld_chained_import_addend64 {
 	ut64 lib_ordinal : 16,
@@ -1745,15 +1730,6 @@ struct dyld_chained_import_addend64 {
 		name_offset : 32;
 	st64 addend;
 };
-
-static inline void dyld_chained_import_addend64_read(struct dyld_chained_import_addend64 *dst, ut8 *data) {
-	ut64 raw_val = rz_read_le64(data);
-	READ_BITS(dst->lib_ordinal, 16);
-	READ_BITS(dst->weak_import, 1);
-	READ_BITS(dst->reserved, 15);
-	READ_BITS(dst->name_offset, 32);
-	dst->addend = rz_read_at_le64(data, 8);
-}
 
 static inline size_t dyld_chained_import_format_size(enum dyld_chained_import_format format) {
 	switch (format) {

@@ -20,25 +20,85 @@
 
 #include "mach0_utils.inc"
 
-static bool read_dyld_chained_fixups_header(struct dyld_chained_fixups_header *header, RzBuffer *buf, ut64 base) {
-	ut64 offset = base;
-	return rz_buf_read_le32_offset(buf, &offset, &header->fixups_version) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->starts_offset) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->imports_offset) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->symbols_offset) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->imports_count) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->imports_format) &&
-		rz_buf_read_le32_offset(buf, &offset, &header->symbols_format);
+static bool mach0_init_chained_fixups_header(RzBuffer *buf, ut64 *offset, struct dyld_chained_fixups_header *header) {
+	return rz_buf_read_le32_offset(buf, offset, &header->fixups_version) &&
+		rz_buf_read_le32_offset(buf, offset, &header->starts_offset) &&
+		rz_buf_read_le32_offset(buf, offset, &header->imports_offset) &&
+		rz_buf_read_le32_offset(buf, offset, &header->symbols_offset) &&
+		rz_buf_read_le32_offset(buf, offset, &header->imports_count) &&
+		rz_buf_read_le32_offset(buf, offset, &header->imports_format) &&
+		rz_buf_read_le32_offset(buf, offset, &header->symbols_format);
 }
 
-static bool read_dyld_chained_starts_in_segment(struct rz_dyld_chained_starts_in_segment *segment, RzBuffer *buf, ut64 base) {
-	ut64 offset = base;
-	return rz_buf_read_le32_offset(buf, &offset, &segment->size) &&
-		rz_buf_read_le16_offset(buf, &offset, &segment->page_size) &&
-		rz_buf_read_le16_offset(buf, &offset, &segment->pointer_format) &&
-		rz_buf_read_le64_offset(buf, &offset, &segment->segment_offset) &&
-		rz_buf_read_le32_offset(buf, &offset, &segment->max_valid_pointer) &&
-		rz_buf_read_le16_offset(buf, &offset, &segment->page_count);
+static bool mach0_init_chained_starts_in_segment(RzBuffer *buf, ut64 *offset, struct rz_dyld_chained_starts_in_segment *segment) {
+	return rz_buf_read_le32_offset(buf, offset, &segment->size) &&
+		rz_buf_read_le16_offset(buf, offset, &segment->page_size) &&
+		rz_buf_read_le16_offset(buf, offset, &segment->pointer_format) &&
+		rz_buf_read_le64_offset(buf, offset, &segment->segment_offset) &&
+		rz_buf_read_le32_offset(buf, offset, &segment->max_valid_pointer) &&
+		rz_buf_read_le16_offset(buf, offset, &segment->page_count);
+}
+
+#define CHAINED_IMPORT_BITS(dst, count) \
+	do { \
+		dst = raw_val & rz_num_bitmask(count); \
+		raw_val >>= count; \
+	} while (0)
+
+static bool mach0_init_chained_import(RzBuffer *buf, ut64 *offset, struct dyld_chained_import *import) {
+	ut32 raw_val = 0;
+	if (!rz_buf_read_le32_offset(buf, offset, &raw_val)) {
+		return false;
+	}
+	CHAINED_IMPORT_BITS(import->lib_ordinal, 8);
+	CHAINED_IMPORT_BITS(import->weak_import, 1);
+	CHAINED_IMPORT_BITS(import->name_offset, 23);
+	return true;
+}
+
+static bool mach0_init_chained_import_addend(RzBuffer *buf, ut64 *offset, struct dyld_chained_import_addend *import) {
+	ut32 raw_val = 0;
+	ut32 addend = 0;
+	if (!rz_buf_read_le32_offset(buf, offset, &raw_val) ||
+		!rz_buf_read_le32_offset(buf, offset, &addend)) {
+		return false;
+	}
+	CHAINED_IMPORT_BITS(import->lib_ordinal, 8);
+	CHAINED_IMPORT_BITS(import->weak_import, 1);
+	CHAINED_IMPORT_BITS(import->name_offset, 23);
+	import->addend = (st32)addend;
+	return true;
+}
+
+static bool mach0_init_chained_import_addend64(RzBuffer *buf, ut64 *offset, struct dyld_chained_import_addend64 *import) {
+	ut64 raw_val = 0;
+	ut64 addend = 0;
+	if (!rz_buf_read_le64_offset(buf, offset, &raw_val) ||
+		!rz_buf_read_le64_offset(buf, offset, &addend)) {
+		return false;
+	}
+	import->addend = (st64)addend;
+	CHAINED_IMPORT_BITS(import->lib_ordinal, 16);
+	CHAINED_IMPORT_BITS(import->weak_import, 1);
+	CHAINED_IMPORT_BITS(import->reserved, 15);
+	CHAINED_IMPORT_BITS(import->name_offset, 32);
+	return true;
+}
+
+#undef CHAINED_IMPORT_BITS
+
+static bool mach0_init_chained_import_by_format(RzBuffer *buf, ut64 *offset, enum dyld_chained_import_format format, void *import) {
+	switch (format) {
+	case DYLD_CHAINED_IMPORT:
+		return mach0_init_chained_import(buf, offset, import);
+	case DYLD_CHAINED_IMPORT_ADDEND:
+		return mach0_init_chained_import_addend(buf, offset, import);
+	case DYLD_CHAINED_IMPORT_ADDEND64:
+		return mach0_init_chained_import_addend64(buf, offset, import);
+	default:
+		rz_warn_if_reached();
+		return false;
+	}
 }
 
 static void parse_chained_imports(RzBuffer *buf, ut32 offset, struct dyld_chained_fixups_header *header, struct mach0_chained_fixups_t *cf) {
@@ -59,37 +119,24 @@ static void parse_chained_imports(RzBuffer *buf, ut32 offset, struct dyld_chaine
 	if (SZT_MUL_OVFCHK(header->imports_count, import_sz)) {
 		return;
 	}
-	size_t imports_buf_sz = (size_t)header->imports_count * import_sz;
-	ut8 *imports_buf = malloc(imports_buf_sz);
-	if (!imports_buf) {
-		return;
-	}
-	if (rz_buf_read_at(buf, offset + header->imports_offset, imports_buf, imports_buf_sz) < imports_buf_sz) {
-		free(imports_buf);
+	// the imports table is used only when it is fully contained in the buffer
+	ut64 imports_at = (ut64)offset + header->imports_offset;
+	ut64 imports_size = (ut64)header->imports_count * import_sz;
+	if (imports_at + imports_size > rz_buf_size(buf)) {
 		return;
 	}
 	rz_vector_reserve(&cf->imports, header->imports_count);
+	ut64 cursor = imports_at;
 	for (size_t i = 0; i < header->imports_count; i++) {
 		void *dst = rz_vector_push(&cf->imports, NULL);
 		if (!dst) {
 			break;
 		}
-		switch (cf->imports_format) {
-		case DYLD_CHAINED_IMPORT:
-			dyld_chained_import_read(dst, imports_buf + import_sz * i);
-			break;
-		case DYLD_CHAINED_IMPORT_ADDEND:
-			dyld_chained_import_addend_read(dst, imports_buf + import_sz * i);
-			break;
-		case DYLD_CHAINED_IMPORT_ADDEND64:
-			dyld_chained_import_addend64_read(dst, imports_buf + import_sz * i);
-			break;
-		default:
-			rz_warn_if_reached();
+		if (!mach0_init_chained_import_by_format(buf, &cursor, cf->imports_format, dst)) {
+			rz_vector_pop(&cf->imports, NULL);
 			break;
 		}
 	}
-	free(imports_buf);
 }
 
 /**
@@ -201,7 +248,8 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 	if (size < sizeof(header)) {
 		return false;
 	}
-	if (!read_dyld_chained_fixups_header(&header, buf, offset)) {
+	ut64 header_offset = offset;
+	if (!mach0_init_chained_fixups_header(buf, &header_offset, &header)) {
 		return false;
 	}
 	if (header.fixups_version > 0) {
@@ -212,7 +260,8 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 	if (header.starts_offset > size) {
 		return false;
 	}
-	if (!rz_buf_read_le32_at(buf, starts_at, &bin->chained_fixups.starts_count)) {
+	ut64 cursor = starts_at;
+	if (!rz_buf_read_le32_offset(buf, &cursor, &bin->chained_fixups.starts_count)) {
 		return false;
 	}
 	struct mach0_chained_fixups_t *cf = &bin->chained_fixups;
@@ -222,18 +271,17 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 	if (!cf->starts) {
 		return false;
 	}
-	ut64 cursor = starts_at + sizeof(ut32);
 	size_t max_count = bin->nsegs;
 	if (max_count > cf->starts_count) {
 		max_count = cf->starts_count;
 	}
 	for (size_t i = 0; i < max_count; i++) {
 		ut32 seg_off = 0;
-		if (!rz_buf_read_le32_at(buf, cursor, &seg_off)) {
-			RZ_LOG_ERROR("Failed to read segment offset at: %" PFMT64x "\n", cursor);
+		const ut64 seg_off_at = cursor;
+		if (!rz_buf_read_le32_offset(buf, &cursor, &seg_off)) {
+			RZ_LOG_ERROR("Failed to read segment offset at: %" PFMT64x "\n", seg_off_at);
 			return false;
 		} else if (!seg_off) {
-			cursor += sizeof(ut32);
 			continue;
 		}
 		struct rz_dyld_chained_starts_in_segment *cur_seg = RZ_NEW0(struct rz_dyld_chained_starts_in_segment);
@@ -241,7 +289,8 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 			return false;
 		}
 		cf->starts[i] = cur_seg;
-		if (!read_dyld_chained_starts_in_segment(cur_seg, buf, starts_at + seg_off)) {
+		ut64 offset_page = starts_at + seg_off;
+		if (!mach0_init_chained_starts_in_segment(buf, &offset_page, cur_seg)) {
 			return false;
 		}
 		if (cur_seg->page_count > 0) {
@@ -250,7 +299,6 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 				cur_seg->page_count = 0;
 				return false;
 			}
-			ut64 offset_page = starts_at + seg_off + 22;
 			for (size_t j = 0; j < cur_seg->page_count; ++j) {
 				if (!rz_buf_read_le16_offset(buf, &offset_page, &page_start[j])) {
 					free(page_start);
@@ -259,7 +307,6 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 			}
 			cur_seg->page_start = page_start;
 		}
-		cursor += sizeof(ut32);
 	}
 
 	parse_chained_imports(buf, offset, &header, cf);
@@ -382,14 +429,16 @@ RZ_IPI void MACH0_(reconstruct_chained_fixups_from_threaded)(struct MACH0_(obj_t
 #define IS_PTR_BIND(x) ((x & (1ULL << 62)) != 0)
 #define IS_FMT_32(fmt) (fmt == DYLD_CHAINED_PTR_32 || fmt == DYLD_CHAINED_PTR_32_CACHE || fmt == DYLD_CHAINED_PTR_32_FIRMWARE)
 
-static bool read_raw_ptr(ut16 fmt, RzBuffer *buf, ut64 cursor, ut64 *out) {
+static bool mach0_init_chained_raw_ptr(RzBuffer *buf, ut64 *offset, ut16 fmt, ut64 *out) {
 	if (IS_FMT_32(fmt)) {
 		ut32 val = 0;
-		bool r = rz_buf_read_le32_at(buf, cursor, &val);
+		if (!rz_buf_read_le32_offset(buf, offset, &val)) {
+			return false;
+		}
 		*out = val;
-		return r;
+		return true;
 	}
-	return rz_buf_read_le64_at(buf, cursor, out);
+	return rz_buf_read_le64_offset(buf, offset, out);
 }
 
 /**
@@ -425,7 +474,8 @@ RZ_IPI void MACH0_(parse_chained_fixups_pointers)(struct MACH0_(obj_t) * obj, Rz
 			ut64 cursor = start + page_idx * page_size + page_start;
 			while (cursor < eob && cursor < end) {
 				ut64 raw_ptr = 0;
-				if (!read_raw_ptr(segment->pointer_format, buf, cursor, &raw_ptr)) {
+				ut64 raw_ptr_offset = cursor;
+				if (!mach0_init_chained_raw_ptr(buf, &raw_ptr_offset, segment->pointer_format, &raw_ptr)) {
 					break;
 				}
 				struct mach0_chained_fixup_t fixup = {
