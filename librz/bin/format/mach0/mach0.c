@@ -2691,7 +2691,7 @@ struct section_t *MACH0_(get_sections)(const struct MACH0_(obj_t) * bin) {
 
 	/* for core files */
 	if (bin->nsects < 1 && bin->nsegs > 0) {
-		const struct MACH0_(segment_command) *seg;
+		const struct MACH0_(segment_command) * seg;
 		if (!(sections = calloc((bin->nsegs + 1), sizeof(struct section_t)))) {
 			return NULL;
 		}
@@ -3458,7 +3458,7 @@ static bool mach_structure_add_load_command(RzStructuredData *lc_info, const str
 		if (!sections) {
 			return false;
 		}
-		const struct MACH0_(section) *sect;
+		const struct MACH0_(section) * sect;
 		rz_vector_foreach (lc->segment.sections, sect) {
 			if (!mach_structure_add_section(sections, sect)) {
 				return false;
