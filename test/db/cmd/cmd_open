@@ -848,8 +848,9 @@ true
             0x000049de      adda.l d0, a0
 EOF
 EXPECT_ERR=<<EOF
-ERROR: unknown thread state structure 11
+ERROR: mach0: unknown thread state structure 11
 ERROR: mach0: Cannot parse thread
+ERROR: mach0: cannot initialize items
 EOF
 RUN
 
