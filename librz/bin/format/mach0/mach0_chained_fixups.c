@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2021-2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2020 Francesco Tamagni <mrmacete@protonmail.ch>
 // SPDX-License-Identifier: LGPL-3.0-only
@@ -106,7 +107,7 @@ static void parse_chained_imports(RzBuffer *buf, ut32 offset, struct dyld_chaine
 	if (header->imports_format != DYLD_CHAINED_IMPORT &&
 		header->imports_format != DYLD_CHAINED_IMPORT_ADDEND &&
 		header->imports_format != DYLD_CHAINED_IMPORT_ADDEND64) {
-		RZ_LOG_WARN("Unsupported Mach-O chained import format: %d\n", (int)header->imports_format);
+		RZ_LOG_WARN("mach0: unsupported Mach-O chained import format: %d\n", (int)header->imports_format);
 		return;
 	}
 	if (!header->imports_count) {
@@ -253,7 +254,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 		return false;
 	}
 	if (header.fixups_version > 0) {
-		RZ_LOG_ERROR("Unsupported fixups version: %u\n", header.fixups_version);
+		RZ_LOG_ERROR("mach0: unsupported fixups version: %u\n", header.fixups_version);
 		return false;
 	}
 	ut64 starts_at = offset + header.starts_offset;
@@ -279,7 +280,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 		ut32 seg_off = 0;
 		const ut64 seg_off_at = cursor;
 		if (!rz_buf_read_le32_offset(buf, &cursor, &seg_off)) {
-			RZ_LOG_ERROR("Failed to read segment offset at: %" PFMT64x "\n", seg_off_at);
+			RZ_LOG_ERROR("mach0: failed to read segment offset at: %" PFMT64x "\n", seg_off_at);
 			return false;
 		} else if (!seg_off) {
 			continue;
@@ -316,7 +317,7 @@ RZ_IPI bool MACH0_(parse_chained_fixups)(struct MACH0_(obj_t) * bin, RzBuffer *b
 		cf->symbols_base_paddr = (ut64)offset + header.symbols_offset;
 		parse_chained_symbols(buf, cf->symbols_base_paddr, RZ_MIN((ut64)offset + size, bin->size), cf);
 	} else {
-		RZ_LOG_WARN("Unsupported Mach-O chained symbols format: %d\n", (int)header.symbols_format);
+		RZ_LOG_WARN("mach0: unsupported Mach-O chained symbols format: %d\n", (int)header.symbols_format);
 		cf->symbols_base_paddr = UT64_MAX;
 	}
 	return true;
@@ -355,11 +356,11 @@ static void reconstruct_threaded_bind(ut64 paddr, ut64 vaddr, st64 addend, ut8 r
 	ReconstructThreadedCtx *ctx = user;
 	struct mach0_chained_fixups_t *cf = &ctx->bin->chained_fixups;
 	if (cf->imports_format != DYLD_CHAINED_IMPORT_THREADED) {
-		RZ_LOG_ERROR("Missing BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB before bind\n");
+		RZ_LOG_ERROR("mach0: missing BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB before bind\n");
 		return;
 	}
 	if (sym_ord >= rz_vector_len(&cf->imports)) {
-		RZ_LOG_ERROR("Imports overflow BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB value\n");
+		RZ_LOG_ERROR("mach0: imports overflow BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB value\n");
 		return;
 	}
 	RzDyldChainedImportThreaded *imp = rz_vector_index_ptr(&cf->imports, sym_ord);
@@ -609,7 +610,7 @@ RZ_IPI void MACH0_(parse_chained_fixups_pointers)(struct MACH0_(obj_t) * obj, Rz
 					break;
 				}
 				default:
-					RZ_LOG_WARN("Unsupported Mach-O pointer format: %u at paddr 0x%" PFMT64x "\n",
+					RZ_LOG_WARN("mach0: unsupported Mach-O pointer format: %u at paddr 0x%" PFMT64x "\n",
 						segment->pointer_format, cursor);
 					goto break_it_all;
 				}

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2010-2020 nibble <nibble.ds@gmail.com>
 // SPDX-FileCopyrightText: 2010-2020 pancake <pancake@nopcode.org>
@@ -18,6 +19,7 @@
 #define CSMAGIC_ENTITLEMENTS       0xfade7171
 #define CSMAGIC_REQUIREMENT        0xfade0c00 /* single Requirement blob */
 #define CSMAGIC_REQUIREMENTS       0xfade0c01 /* Requirements vector (internal requirements) */
+#define CSMAGIC_BLOBWRAPPER        0xfade0b01 /* CMS signature, among other things */
 
 #define CS_PAGE_SIZE 4096
 
@@ -29,13 +31,17 @@
 #define CS_HASH_SIZE_SHA256           32
 #define CS_HASH_SIZE_SHA256_TRUNCATED 20
 
-#define CSSLOT_CODEDIRECTORY 0
-#define CSSLOT_INFOSLOT      1
-#define CSSLOT_REQUIREMENTS  2
-#define CSSLOT_RESOURCEDIR   3
-#define CSSLOT_APPLICATION   4
-#define CSSLOT_ENTITLEMENTS  5
-#define CSSLOT_CMS_SIGNATURE 0x10000
+#define CSSLOT_CODEDIRECTORY    0
+#define CSSLOT_INFOSLOT         1
+#define CSSLOT_REQUIREMENTS     2
+#define CSSLOT_RESOURCEDIR      3
+#define CSSLOT_APPLICATION      4
+#define CSSLOT_ENTITLEMENTS     5
+#define CSSLOT_DER_ENTITLEMENTS 7
+#define CSSLOT_CMS_SIGNATURE    0x10000
+
+#define CSSLOT_ALTERNATE_CODEDIRECTORIES   0x1000
+#define CSSLOT_ALTERNATE_CODEDIRECTORY_MAX 5
 
 struct section_t {
 	ut64 offset;
@@ -104,7 +110,6 @@ struct super_blob_t {
 };
 
 struct MACH0_(opts_t) {
-	bool verbose;
 	ut64 header_at;
 	ut64 symbols_off;
 	bool patch_relocs;
@@ -145,6 +150,70 @@ struct mach0_chained_fixup_t {
 	bool is_bind;
 	ut64 addend;
 	ut32 bind_ordinal; ///< if is_bind, the ordinal of the chained import
+};
+
+/**
+ * \brief Layout of the code directory blob of a code signature
+ */
+typedef struct {
+	ut32 magic; ///< magic number (CSMAGIC_CODEDIRECTORY)
+	ut32 length; ///< total length of CodeDirectory blob
+	ut32 version; ///< compatibility version
+	ut32 flags; ///< setup and mode flags
+	ut32 hashOffset; ///< offset of hash slot element at index zero
+	ut32 identOffset; ///< offset of identifier string
+	ut32 nSpecialSlots; ///< number of special hash slots
+	ut32 nCodeSlots; ///< number of ordinary (code) hash slots
+	ut32 codeLimit; ///< limit to main image signature range
+	ut8 hashSize; ///< size of each hash in bytes
+	ut8 hashType; ///< type of hash (cdHashType* constants)
+	ut8 platform; ///< unused (must be zero)
+	ut8 pageSize; ///< log2(page size in bytes); 0 => infinite
+	ut32 spare2; ///< unused (must be zero)
+	// the fields below are available only on newer versions
+	ut32 scatterOffset;
+	ut32 teamIDOffset;
+} CSCodeDirectory;
+
+/**
+ * \brief Code directory blob of a code signature, as parsed from the binary
+ */
+struct mach0_code_directory_t {
+	ut32 slot; ///< CSSLOT_CODEDIRECTORY or one of the alternate code directories slots
+	ut64 offset; ///< physical offset of the code directory blob
+	CSCodeDirectory cd;
+	char *identity; ///< identifier string, NULL if missing
+	char *team_id; ///< team identifier, NULL if missing
+	const char *hash_algo; ///< hash algorithm of the code directory, NULL if unknown
+	ut8 *cdhash; ///< hash of the whole code directory, NULL if not computed
+	RzHashSize cdhash_size;
+};
+
+/**
+ * \brief Entry of the index of the embedded signature super blob
+ */
+struct mach0_code_signature_blob_t {
+	ut32 type; ///< CSSLOT_* value
+	ut32 offset; ///< offset relative to the super blob
+	bool has_header; ///< whether the blob header below was read
+	ut32 magic;
+	ut32 length;
+};
+
+/**
+ * \brief Code signature (LC_CODE_SIGNATURE) as parsed from the binary
+ */
+struct mach0_code_signature_t {
+	bool present; ///< true when the super blob header was parsed
+	ut64 offset; ///< physical offset of the super blob (dataoff)
+	ut32 size; ///< size of the signature data (datasize)
+	ut32 magic;
+	ut32 length;
+	ut32 count;
+	RzVector /*<struct mach0_code_signature_blob_t>*/ blobs;
+	RzVector /*<struct mach0_code_directory_t>*/ code_directories;
+	char *requirements_ident; ///< identifier found in the requirements blob, NULL if missing
+	RzCMS *cms; ///< CMS signature (CSSLOT_CMS_SIGNATURE), NULL if missing or invalid
 };
 
 /**
@@ -308,13 +377,14 @@ struct MACH0_(obj_t) {
 	RzPVector /*<struct reloc_t *>*/ *patchable_relocs; ///< weak pointers to relocs in `relocs` which should be patched
 	RzVector /*<struct mach0_patch_t>*/ patches; ///< all the writes needed to patch relocs and chained fixups
 	bool has_patched_vfile; ///< whether the file needs a patched virtual file (even if empty)
+	struct mach0_code_signature_t code_signature; ///< parsed LC_CODE_SIGNATURE
 	RzHash *hash;
 };
 
 #define MACH0_VFILE_NAME_RELOC_TARGETS "reloc-targets"
 #define MACH0_VFILE_NAME_PATCHED       "patched"
 
-void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, bool verbose);
+void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options);
 struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * options);
 void *MACH0_(mach0_free)(struct MACH0_(obj_t) * bin);
 struct section_t *MACH0_(get_sections)(const struct MACH0_(obj_t) * bin);

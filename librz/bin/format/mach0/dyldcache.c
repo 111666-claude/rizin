@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2021 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2021 keegan
 // SPDX-FileCopyrightText: 2020-2021 Francesco Tamagni <mrmacete@protonmail.ch>
@@ -403,7 +404,6 @@ RZ_API objc_cache_opt_info *rz_dyldcache_get_objc_opt_info(RzBinFile *bf, RzDyld
 		}
 
 		struct MACH0_(opts_t) opts = { 0 };
-		opts.verbose = bf->rbin->verbose;
 		opts.header_at = bin->header_at;
 
 		struct MACH0_(obj_t) *mach0 = MACH0_(new_buf)(cache->buf, &opts);

@@ -38,7 +38,7 @@ static struct MACH0_(obj_t) * bin_to_mach0(RzBinFile *bf, RzDyldBinImage *bin) {
 
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf->rbin->verbose);
+	(&opts);
 	opts.header_at = bin->header_at - bin->hdr_offset;
 	opts.symbols_off = bin->symbols_off;
 

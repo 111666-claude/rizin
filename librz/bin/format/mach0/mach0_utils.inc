@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2021 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2010-2020 nibble <nibble.ds@gmail.com>
 // SPDX-FileCopyrightText: 2010-2020 pancake <pancake@nopcode.org>
@@ -8,7 +9,7 @@ static inline ut64 read_uleb128(ut8 **p, ut8 *end) {
 	ut64 v;
 	*p = (ut8 *)rz_uleb128(*p, end - *p, &v, &error);
 	if (error) {
-		RZ_LOG_ERROR("%s", error);
+		RZ_LOG_ERROR("mach0: %s", error);
 		RZ_FREE(error);
 		return UT64_MAX;
 	}

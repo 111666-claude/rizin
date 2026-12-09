@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2021-2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2020 Francesco Tamagni <mrmacete@protonmail.ch>
 // SPDX-FileCopyrightText: 2010-2020 nibble <nibble.ds@gmail.com>
@@ -256,7 +257,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 	if (!rz_buf_read_offset(buf, &bind_off, opcodes, bind_size) ||
 		!rz_buf_read_offset(buf, &lazy_off, opcodes + bind_size, lazy_size) ||
 		!rz_buf_read_offset(buf, &weak_off, opcodes + bind_size + lazy_size, weak_size)) {
-		RZ_LOG_ERROR("Error: read (dyld_info bind) at 0x%08" PFMT64x "\n", (ut64)(size_t)bin->dyld_info->bind_off);
+		RZ_LOG_ERROR("mach0: read (dyld_info bind) at 0x%08" PFMT64x "\n", (ut64)(size_t)bin->dyld_info->bind_off);
 		RZ_FREE(opcodes);
 		return;
 	}
@@ -300,7 +301,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 					}
 					ut64 table_size = read_uleb128(&p, end);
 					if (!is_valid_ordinal_table_size(table_size)) {
-						RZ_LOG_ERROR("Error: BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB size is wrong\n");
+						RZ_LOG_ERROR("mach0: BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB size is wrong\n");
 						break;
 					}
 					threaded_table_size_cb(table_size, user);
@@ -313,7 +314,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 					}
 					break;
 				default:
-					RZ_LOG_ERROR("Error: Unexpected BIND_OPCODE_THREADED sub-opcode: 0x%x\n", imm);
+					RZ_LOG_ERROR("mach0: unexpected BIND_OPCODE_THREADED sub-opcode: 0x%x\n", imm);
 				}
 				break;
 			}
@@ -373,7 +374,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 			case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
 				seg_idx = imm;
 				if (seg_idx >= bin->nsegs) {
-					RZ_LOG_ERROR("Error: BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB"
+					RZ_LOG_ERROR("mach0: BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB"
 						     " has unexistent segment %d\n",
 						seg_idx);
 					goto beach;
@@ -403,7 +404,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 	} while (0)
 			case BIND_OPCODE_DO_BIND:
 				if (!is_threaded && seg_off >= seg_size) {
-					RZ_LOG_ERROR("Error: Malformed DO bind opcode 0x%" PFMT64x "\n", seg_off);
+					RZ_LOG_ERROR("mach0: malformed DO bind opcode 0x%" PFMT64x "\n", seg_off);
 					goto beach;
 				}
 				DO_BIND();
@@ -415,7 +416,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 				break;
 			case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
 				if (seg_off >= seg_size) {
-					RZ_LOG_ERROR("Error: Malformed ADDR ULEB bind opcode\n");
+					RZ_LOG_ERROR("mach0: malformed ADDR ULEB bind opcode\n");
 					goto beach;
 				}
 				DO_BIND();
@@ -423,7 +424,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 				break;
 			case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
 				if (seg_off >= seg_size) {
-					RZ_LOG_ERROR("Error: Malformed IMM SCALED bind opcode\n");
+					RZ_LOG_ERROR("mach0: malformed IMM SCALED bind opcode\n");
 					goto beach;
 				}
 				DO_BIND();
@@ -434,7 +435,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 				skip = read_uleb128(&p, end);
 				for (j = 0; j < count; j++) {
 					if (seg_off >= seg_size) {
-						RZ_LOG_ERROR("Error: Malformed ULEB TIMES bind opcode\n");
+						RZ_LOG_ERROR("mach0: malformed ULEB TIMES bind opcode\n");
 						goto beach;
 					}
 					DO_BIND();
@@ -443,7 +444,7 @@ RZ_IPI void MACH0_(bind_opcodes_foreach)(struct MACH0_(obj_t) * bin, RzBuffer *b
 				break;
 #undef DO_BIND
 			default:
-				RZ_LOG_ERROR("Error: unknown bind opcode 0x%02x in dyld_info\n", *p);
+				RZ_LOG_ERROR("mach0: unknown bind opcode 0x%02x in dyld_info\n", *p);
 				goto beach;
 			}
 		}
@@ -617,7 +618,7 @@ static bool reloc_patch_value(const struct MACH0_(obj_t) * bin, const struct rel
 				ins_len = 5;
 				break;
 			default:
-				RZ_LOG_ERROR("Warning: unsupported reloc type for X86_64 (%d), please file a bug.\n", reloc->type);
+				RZ_LOG_WARN("mach0: unsupported reloc type for X86_64 (%d), please file a bug.\n", reloc->type);
 				return false;
 			}
 			break;
@@ -630,7 +631,7 @@ static bool reloc_patch_value(const struct MACH0_(obj_t) * bin, const struct rel
 		case CPU_TYPE_ARM:
 			break;
 		default:
-			RZ_LOG_ERROR("Warning: unsupported architecture for patching relocs, please file a bug. %s\n", MACH0_(get_cputype_from_hdr)(&bin->hdr));
+			RZ_LOG_WARN("mach0: unsupported architecture for patching relocs, please file a bug. %s\n", MACH0_(get_cputype_from_hdr)(&bin->hdr));
 			return false;
 		}
 	}

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2009-2019 pancake <pancake@nopcode.org>
 // SPDX-License-Identifier: LGPL-3.0-only
@@ -44,7 +45,7 @@ static bool mach0_load_buffer(RzBinFile *bf, RzBinObject *obj, RzBuffer *buf, Sd
 	rz_return_val_if_fail(bf && obj && buf, false);
 	struct MACH0_(opts_t) opts;
 	MACH0_(opts_set_default)
-	(&opts, bf->rbin->verbose);
+	(&opts);
 	struct MACH0_(obj_t) *res = MACH0_(new_buf)(buf, &opts);
 	if (res) {
 		sdb_ns_set(sdb, "info", res->kv);

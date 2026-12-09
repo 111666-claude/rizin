@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-License-Identifier: LGPL-3.0-only
 
@@ -185,7 +186,7 @@ RZ_API RZ_NONNULL const char *rz_mach0_cpusubtype_tostring(ut32 cputype, ut32 cp
 		case CPU_SUBTYPE_ARM_V7EM:
 			return "v7em";
 		default:
-			eprintf("Unknown arm subtype %d\n", cpusubtype & 0xff);
+			RZ_LOG_WARN("mach0: unknown arm subtype %d\n", cpusubtype & 0xff);
 			return "unknown arm subtype";
 		}
 	case CPU_TYPE_SPARC:

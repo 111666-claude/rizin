@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 deroad <deroad@kumo.xn--q9jyb4c>
 // SPDX-FileCopyrightText: 2023 Florian Märkl <info@florianmaerkl.de>
 // SPDX-FileCopyrightText: 2010-2020 nibble <nibble.ds@gmail.com>
 // SPDX-FileCopyrightText: 2010-2020 pancake <pancake@nopcode.org>
@@ -11,14 +12,6 @@
 #include <rz_analysis.h>
 
 #include "mach0_utils.inc"
-
-// TODO: deprecate bprintf and Eprintf and use RZ_LOG_*() instead
-#define bprintf \
-	if (bin->options.verbose) \
-	eprintf
-#define Eprintf \
-	if (mo->options.verbose) \
-	eprintf
 
 /**
  * The code signature blobs (super blob, blob indexes, code directory, etc..)
@@ -57,29 +50,6 @@ typedef struct {
 	int i;
 	ut8 *next_child;
 } TrieState;
-
-/**
- * \brief Layout of the code directory blob of a code signature
- */
-typedef struct {
-	ut32 magic; ///< magic number (CSMAGIC_CODEDIRECTORY)
-	ut32 length; ///< total length of CodeDirectory blob
-	ut32 version; ///< compatibility version
-	ut32 flags; ///< setup and mode flags
-	ut32 hashOffset; ///< offset of hash slot element at index zero
-	ut32 identOffset; ///< offset of identifier string
-	ut32 nSpecialSlots; ///< number of special hash slots
-	ut32 nCodeSlots; ///< number of ordinary (code) hash slots
-	ut32 codeLimit; ///< limit to main image signature range
-	ut8 hashSize; ///< size of each hash in bytes
-	ut8 hashType; ///< type of hash (cdHashType* constants)
-	ut8 platform; ///< unused (must be zero)
-	ut8 pageSize; ///< log2(page size in bytes); 0 => infinite
-	ut32 spare2; ///< unused (must be zero)
-	// the fields below are available only on newer versions
-	ut32 scatterOffset;
-	ut32 teamIDOffset;
-} CSCodeDirectory;
 
 static ut64 entry_to_vaddr(const struct MACH0_(obj_t) * bin) {
 	switch (bin->main_cmd.cmd) {
@@ -588,12 +558,6 @@ static bool mach0_init_build_version_command(RzBuffer *b, ut64 *offset, struct l
 		rz_buf_read_ble32_offset(b, offset, ntools, big_endian);
 }
 
-static bool mach0_init_data_in_code_entry(RzBuffer *b, ut64 *offset, struct data_in_code_entry *dice, bool big_endian) {
-	return rz_buf_read_ble32_offset(b, offset, &dice->offset, big_endian) &&
-		rz_buf_read_ble16_offset(b, offset, &dice->length, big_endian) &&
-		rz_buf_read_ble16_offset(b, offset, &dice->kind, big_endian);
-}
-
 /**
  * \brief Detects the endianness of the binary by checking the magic at \p offset
  */
@@ -624,7 +588,7 @@ static bool init_hdr(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	}
 	ut64 offset = bin->options.header_at;
 	if (!mach0_init_mach_header(buf, &offset, &bin->hdr, bin->big_endian)) {
-		bprintf("Error: read (hdr)\n");
+		RZ_LOG_ERROR("mach0: read (hdr)\n");
 		return false;
 	}
 	init_sdb_formats(bin);
@@ -661,7 +625,7 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 	j = bin->nsegs - 1;
 	ut64 offset = off;
 	if (!mach0_init_segment_command(buf, &offset, &bin->segs[j], bin->big_endian)) {
-		bprintf("Error: read (seg)\n");
+		RZ_LOG_ERROR("mach0: read (seg)\n");
 		return false;
 	}
 
@@ -678,12 +642,12 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 		bin->nsects += bin->segs[j].nsects;
 		if (bin->nsects > 128) {
 			int new_nsects = bin->nsects & 0xf;
-			bprintf("WARNING: mach0 header contains too many sections (%d). Wrapping to %d\n",
+			RZ_LOG_WARN("mach0: header contains too many sections (%d). Wrapping to %d\n",
 				bin->nsects, new_nsects);
 			bin->nsects = new_nsects;
 		}
 		if ((int)bin->nsects < 1) {
-			bprintf("Warning: Invalid number of sections\n");
+			RZ_LOG_WARN("mach0: invalid number of sections\n");
 			bin->nsects = sect;
 			return false;
 		}
@@ -719,7 +683,7 @@ static bool parse_segments(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 			ut64 section_offset = off + sizeof(struct MACH0_(segment_command)) + j * sizeof(struct MACH0_(section));
 			offset = section_offset;
 			if (!mach0_init_section(buf, &offset, &bin->sects[k], bin->big_endian)) {
-				bprintf("Error: read (sects)\n");
+				RZ_LOG_ERROR("mach0: read (sects)\n");
 				bin->nsects = sect;
 				return false;
 			}
@@ -755,7 +719,7 @@ static bool parse_symtab(struct MACH0_(obj_t) * mo, RzBuffer *buf, ut64 off) {
 	}
 	ut64 offset = off;
 	if (!mach0_init_symtab_command(buf, &offset, &st, be)) {
-		Eprintf("Error: read (symtab)\n");
+		RZ_LOG_ERROR("mach0: read (symtab)\n");
 		return false;
 	}
 	st.symoff += mo->options.symbols_off;
@@ -799,7 +763,7 @@ static bool parse_symtab(struct MACH0_(obj_t) * mo, RzBuffer *buf, ut64 off) {
 error:
 	RZ_FREE(mo->symstr);
 	RZ_FREE(mo->symtab);
-	Eprintf("%s\n", error_message);
+	RZ_LOG_ERROR("mach0: %s\n", error_message);
 	return false;
 }
 
@@ -813,7 +777,7 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 
 	ut64 offset = off;
 	if (!mach0_init_dysymtab_command(buf, &offset, &bin->dysymtab, bin->big_endian)) {
-		bprintf("Error: read (dysymtab)\n");
+		RZ_LOG_ERROR("mach0: read (dysymtab)\n");
 		return false;
 	}
 
@@ -838,7 +802,7 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 		offset = bin->dysymtab.tocoff;
 		for (i = 0; i < bin->ntoc; i++) {
 			if (!mach0_init_dylib_table_of_contents(buf, &offset, &bin->toc[i], bin->big_endian)) {
-				bprintf("Error: read (toc)\n");
+				RZ_LOG_ERROR("mach0: read (toc)\n");
 				RZ_FREE(bin->toc);
 				return false;
 			}
@@ -866,7 +830,7 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 		offset = bin->dysymtab.modtaboff;
 		for (i = 0; i < bin->nmodtab; i++) {
 			if (!mach0_init_dylib_module(buf, &offset, &bin->modtab[i], bin->big_endian)) {
-				bprintf("Error: read (modtab)\n");
+				RZ_LOG_ERROR("mach0: read (modtab)\n");
 				RZ_FREE(bin->modtab);
 				return false;
 			}
@@ -893,7 +857,7 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 		}
 		offset = bin->dysymtab.indirectsymoff;
 		if (!mach0_read_ut32_array_offset(buf, &offset, bin->indirectsyms, bin->nindirectsyms, bin->big_endian)) {
-			bprintf("Error: read (indirect syms)\n");
+			RZ_LOG_ERROR("mach0: read (indirect syms)\n");
 			RZ_FREE(bin->indirectsyms);
 			return false;
 		}
@@ -902,129 +866,110 @@ static bool parse_dysymtab(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) 
 	return true;
 }
 
-static char *readString(ut8 *p, int off, int len) {
-	if (off < 0 || off >= len) {
+static const char *code_directory_hash_algo(ut8 hash_type) {
+	switch (hash_type) {
+	case CS_HASHTYPE_SHA1:
+		return "sha1";
+	case CS_HASHTYPE_SHA256:
+	case CS_HASHTYPE_SHA256_TRUNCATED:
+		return "sha256";
+	case 4: // CS_HASHTYPE_SHA384
+		return "sha384";
+	default:
 		return NULL;
 	}
-	return rz_str_ndup((const char *)p + off, len - off);
 }
 
-static void parseCodeDirectory(struct MACH0_(obj_t) * mo, RzBuffer *b, ut64 off, ut32 datasize) {
-	CSCodeDirectory cscd = { 0 };
+/**
+ * \brief Reads a string stored at \p string_offset within the blob at \p blob_offset of \p blob_length bytes
+ */
+static char *read_blob_string(RzBuffer *buf, ut64 blob_offset, ut32 blob_length, ut32 string_offset) {
+	if (!string_offset || string_offset >= blob_length) {
+		return NULL;
+	}
+	ut64 offset = blob_offset + string_offset;
+	return mach0_read_string_offset(buf, &offset, blob_length - string_offset, false);
+}
+
+static void code_directory_fini(void *element, RZ_UNUSED void *user) {
+	struct mach0_code_directory_t *dir = element;
+	free(dir->identity);
+	free(dir->team_id);
+	free(dir->cdhash);
+}
+
+static void code_signature_init(struct mach0_code_signature_t *cs) {
+	rz_vector_init(&cs->blobs, sizeof(struct mach0_code_signature_blob_t), NULL, NULL);
+	rz_vector_init(&cs->code_directories, sizeof(struct mach0_code_directory_t), code_directory_fini, NULL);
+}
+
+static void code_signature_fini(struct mach0_code_signature_t *cs) {
+	rz_vector_fini(&cs->blobs);
+	rz_vector_fini(&cs->code_directories);
+	free(cs->requirements_ident);
+	rz_pkcs7_cms_free(cs->cms);
+}
+
+/**
+ * \brief Parses a code directory blob and its identifiers and computes its hash (CDHash)
+ */
+static void parse_code_directory(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut32 slot, ut64 off) {
+	struct mach0_code_directory_t dir = { 0 };
+	dir.slot = slot;
+	dir.offset = off;
 	ut64 offset = off;
-	eprintf("Offset: 0x%08" PFMT64x "\n", off);
-	if (!mach0_init_code_directory(b, &offset, &cscd)) {
-		eprintf("Invalid code directory\n");
+	if (!mach0_init_code_directory(buf, &offset, &dir.cd) || dir.cd.magic != CSMAGIC_CODEDIRECTORY) {
+		RZ_LOG_ERROR("mach0: invalid code directory at 0x%" PFMT64x "\n", off);
 		return;
 	}
-
-	// raw blob, used to access the identity strings and the hashes
-	ut64 buf_size = rz_buf_size(b);
-	int psize = off < buf_size ? RZ_MIN(datasize, buf_size - off) : 0;
-	ut8 *p = calloc(1, psize + 1);
-	if (!p) {
-		return;
+	// the scatter and team id offsets exist only on newer versions
+	if (dir.cd.version < 0x20100) {
+		dir.cd.scatterOffset = 0;
 	}
-	offset = off;
-	if (!rz_buf_read_offset(b, &offset, p, psize)) {
-		free(p);
-		return;
+	if (dir.cd.version < 0x20200) {
+		dir.cd.teamIDOffset = 0;
 	}
+	const ut32 length = off < bin->size ? RZ_MIN(dir.cd.length, bin->size - off) : 0;
+	dir.identity = read_blob_string(buf, off, length, dir.cd.identOffset);
+	dir.team_id = read_blob_string(buf, off, length, dir.cd.teamIDOffset);
+	dir.hash_algo = code_directory_hash_algo(dir.cd.hashType);
 
-	eprintf("Version: %x\n", cscd.version);
-	eprintf("Flags: %x\n", cscd.flags);
-	eprintf("Length: %d\n", cscd.length);
-	eprintf("PageSize: %d\n", cscd.pageSize);
-	eprintf("hashOffset: %d\n", cscd.hashOffset);
-	eprintf("codeLimit: %d\n", cscd.codeLimit);
-	eprintf("hashSize: %d\n", cscd.hashSize);
-	eprintf("hashType: %d\n", cscd.hashType);
-	char *identity = readString(p, cscd.identOffset, psize);
-	eprintf("Identity: %s\n", identity);
-	char *teamId = readString(p, cscd.teamIDOffset, psize);
-	eprintf("TeamID: %s\n", teamId);
-	eprintf("CodeSlots: %d\n", cscd.nCodeSlots);
-	free(identity);
-	free(teamId);
-
-	const char *digest_algo = "sha1";
-	switch (cscd.hashType) {
-	case 0: // SHA1 == 20 bytes
-	case 1: // SHA1 == 20 bytes
-		digest_algo = "sha1";
-		break;
-	case 2: // SHA256 == 32 bytes
-		digest_algo = "sha256";
-		break;
-	}
-
-	// computed cdhash
-	RzHashSize digest_size = 0;
-	ut8 *digest = NULL;
-
-	ut32 fofsz = cscd.length;
-	ut8 *fofbuf = calloc(fofsz, 1);
-	if (fofbuf) {
+	if (dir.hash_algo && length == dir.cd.length && length > 0) {
+		ut8 *blob = malloc(length);
 		offset = off;
-		if (!rz_buf_read_offset(b, &offset, fofbuf, fofsz)) {
-			eprintf("Invalid cdhash offset/length values\n");
-			free(fofbuf);
-			goto parseCodeDirectory_end;
+		if (blob && rz_buf_read_offset(buf, &offset, blob, length)) {
+			dir.cdhash = rz_hash_cfg_calculate_small_block(bin->hash, dir.hash_algo, blob, length, &dir.cdhash_size);
 		}
-
-		digest = rz_hash_cfg_calculate_small_block(mo->hash, digest_algo, fofbuf, fofsz, &digest_size);
-		free(fofbuf);
-		if (!digest) {
-			goto parseCodeDirectory_end;
-		}
-
-		eprintf("ph %s @ 0x%" PFMT64x "!%d\n", digest_algo, off, fofsz);
-		eprintf("ComputedCDHash: ");
-		for (ut32 i = 0; i < digest_size; i++) {
-			eprintf("%02x", digest[i]);
-		}
-		eprintf("\n");
-		RZ_FREE(digest);
+		free(blob);
 	}
-	// show and check the rest of hashes
-	eprintf("Hashed region: 0x%08" PFMT64x " - 0x%08" PFMT64x "\n", (ut64)0, (ut64)cscd.codeLimit);
-	for (ut32 j = 0; j < cscd.nCodeSlots; j++) {
-		ut64 fof = 4096 * (ut64)j;
-		ut64 idx = cscd.hashOffset + (ut64)j * digest_size;
-		if (!digest_size || fof >= cscd.codeLimit || idx + digest_size > psize) {
-			break;
-		}
-		ut8 *hash = p + idx;
-		eprintf("0x%08" PFMT64x "  ", off + idx);
-		for (ut32 k = 0; k < digest_size; k++) {
-			eprintf("%02x", hash[k]);
-		}
-		ut8 page[4096];
-		ut32 page_size = RZ_MIN(sizeof(page), cscd.codeLimit - fof);
-		offset = fof;
-		if (!rz_buf_read_offset(b, &offset, page, page_size)) {
-			break;
-		}
-
-		digest = rz_hash_cfg_calculate_small_block(mo->hash, digest_algo, page, page_size, &digest_size);
-		if (!digest) {
-			break;
-		}
-
-		if (memcmp(hash, digest, digest_size)) {
-			eprintf("  wx ");
-			for (ut32 i = 0; i < digest_size; i++) {
-				eprintf("%02x", digest[i]);
-			}
-		} else {
-			eprintf("  OK");
-		}
-		eprintf("\n");
-		free(digest);
+	if (!rz_vector_push(&bin->code_signature.code_directories, &dir)) {
+		code_directory_fini(&dir, NULL);
 	}
+}
 
-parseCodeDirectory_end:
-	free(p);
+/**
+ * \brief Parses the CMS signature (PKCS#7, DER encoded) wrapped into the blob at \p off
+ */
+static void parse_cms_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
+	struct blob_t wrapper = { 0 };
+	ut64 offset = off;
+	if (!mach0_init_blob(buf, &offset, &wrapper) || wrapper.length <= sizeof(struct blob_t)) {
+		return;
+	}
+	ut32 der_size = wrapper.length - sizeof(struct blob_t);
+	if (offset > bin->size || der_size > bin->size - offset) {
+		RZ_LOG_ERROR("mach0: invalid CMS signature size\n");
+		return;
+	}
+	ut8 *der = malloc(der_size);
+	if (!der) {
+		return;
+	}
+	if (rz_buf_read_offset(buf, &offset, der, der_size)) {
+		rz_pkcs7_cms_free(bin->code_signature.cms);
+		bin->code_signature.cms = rz_pkcs7_cms_parse(der, der_size);
+	}
+	free(der);
 }
 
 static void set_signature(struct MACH0_(obj_t) * bin, const char *message) {
@@ -1032,10 +977,71 @@ static void set_signature(struct MACH0_(obj_t) * bin, const char *message) {
 	bin->signature = (ut8 *)rz_str_dup(message);
 }
 
-// parse the Load Command
+/**
+ * \brief Parses the entitlements blob at \p off and stores them into bin->signature
+ */
+static void parse_entitlements(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
+	if (off > bin->size || off + sizeof(struct blob_t) > bin->size) {
+		set_signature(bin, "Malformed entitlement");
+		return;
+	}
+	struct blob_t entitlements = { 0 };
+	ut64 offset = off;
+	if (!mach0_init_blob(buf, &offset, &entitlements)) {
+		return;
+	}
+	int len = entitlements.length - sizeof(struct blob_t);
+	if (len > bin->size || len <= 1 || off + sizeof(struct blob_t) + len >= rz_buf_size(buf)) {
+		set_signature(bin, "Malformed entitlement");
+		return;
+	}
+	ut8 *signature = calloc(1, len + 1);
+	if (!signature) {
+		return;
+	}
+	// offset already points at the end of the blob header
+	if (!rz_buf_read_offset(buf, &offset, signature, len)) {
+		free(signature);
+		set_signature(bin, "Malformed entitlement");
+		return;
+	}
+	free(bin->signature);
+	bin->signature = signature;
+}
+
+/**
+ * \brief Parses the identifier stored in the requirements blob at \p off
+ */
+static void parse_requirements(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
+	// requirements blob followed by the identifier string
+	const ut64 requirements = off + 16;
+	const ut32 max_ident_len = 256 - 28 - 1;
+	ut32 slot_size = 0;
+	ut64 offset = requirements + 8;
+	if (!rz_buf_read_ble32_offset(buf, &offset, &slot_size, MACH0_CS_BIG_ENDIAN)) {
+		return;
+	}
+	if (slot_size >= 256) {
+		RZ_LOG_DEBUG("mach0: invalid code slot size\n");
+		return;
+	}
+	offset = requirements + 28;
+	char *ident = mach0_read_string_offset(buf, &offset, RZ_MIN(slot_size, max_ident_len), false);
+	if (!ident) {
+		return;
+	}
+	sdb_set(bin->kv, "mach0.ident", ident);
+	free(bin->code_signature.requirements_ident);
+	bin->code_signature.requirements_ident = ident;
+}
+
+/**
+ * \brief Parses the code signature referenced by the LC_CODE_SIGNATURE command at \p off
+ */
 static bool parse_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
 	struct linkedit_data_command link = { 0 };
 	struct super_blob_t super = { { 0 } };
+	struct mach0_code_signature_t *cs = &bin->code_signature;
 	bin->signature = NULL;
 
 	if (off > bin->size || off + sizeof(struct linkedit_data_command) > bin->size) {
@@ -1043,7 +1049,7 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off)
 	}
 	ut64 offset = off;
 	if (!mach0_init_linkedit_data_command(buf, &offset, &link, bin->big_endian)) {
-		bprintf("Failed to get data while parsing LC_CODE_SIGNATURE command\n");
+		RZ_LOG_ERROR("mach0: failed to get data while parsing LC_CODE_SIGNATURE command\n");
 		return false;
 	}
 
@@ -1057,19 +1063,24 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off)
 	if (!mach0_init_super_blob(buf, &offset, &super)) {
 		return false;
 	}
+	cs->present = true;
+	cs->offset = data;
+	cs->size = link.datasize;
+	cs->magic = super.blob.magic;
+	cs->length = super.blob.length;
+	cs->count = super.count;
 
-	char *verbose = rz_sys_getenv("RZ_BIN_CODESIGN_VERBOSE");
-	bool isVerbose = false;
-	if (verbose) {
-		isVerbose = *verbose;
-		free(verbose);
+	// the blob index cannot be bigger than the signature data
+	ut32 max_count = 0;
+	const ut64 data_size = RZ_MIN((ut64)link.datasize, bin->size - data);
+	if (data_size > sizeof(struct super_blob_t)) {
+		max_count = (data_size - sizeof(struct super_blob_t)) / sizeof(struct blob_index_t);
 	}
-	// to dump all certificates
-	// [0x00053f75]> b 5K;/x 30800609;wtf @@ hit*
-	// then do this:
-	// $ openssl asn1parse -inform der -in a|less
-	// $ openssl pkcs7 -inform DER -print_certs -text -in a
-	for (ut32 i = 0; i < super.count; i++) {
+	if (super.count > max_count) {
+		RZ_LOG_WARN("mach0: code signature blob count %u exceeds its data size, limiting it to %u\n", super.count, max_count);
+	}
+	const ut32 count = RZ_MIN(super.count, max_count);
+	for (ut32 i = 0; i < count; i++) {
 		if (data + i > bin->size) {
 			set_signature(bin, "Malformed entitlement");
 			break;
@@ -1079,102 +1090,46 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off)
 		if (!mach0_init_blob_index(buf, &offset, &idx)) {
 			break;
 		}
-		switch (idx.type) {
-		case CSSLOT_ENTITLEMENTS: {
-			ut64 off = data + idx.offset;
-			if (off > bin->size || off + sizeof(struct blob_t) > bin->size) {
-				set_signature(bin, "Malformed entitlement");
-				break;
-			}
-			struct blob_t entitlements = { 0 };
-			offset = off;
-			if (!mach0_init_blob(buf, &offset, &entitlements)) {
-				break;
-			}
-			int len = entitlements.length - sizeof(struct blob_t);
-			if (len <= bin->size && len > 1) {
-				if (off + sizeof(struct blob_t) + len < rz_buf_size(buf)) {
-					ut8 *signature = calloc(1, len + 1);
-					if (!signature) {
-						break;
-					}
-					// offset already points at the end of the blob header
-					if (!rz_buf_read_offset(buf, &offset, signature, len)) {
-						free(signature);
-						set_signature(bin, "Malformed entitlement");
-						break;
-					}
-					free(bin->signature);
-					bin->signature = signature;
-				} else {
-					set_signature(bin, "Malformed entitlement");
-				}
-			} else {
-				set_signature(bin, "Malformed entitlement");
-			}
-			break;
+		const ut64 blob_offset = data + idx.offset;
+		struct mach0_code_signature_blob_t blob = {
+			.type = idx.type,
+			.offset = idx.offset,
+		};
+		struct blob_t header = { 0 };
+		offset = blob_offset;
+		if (blob_offset < bin->size && mach0_init_blob(buf, &offset, &header)) {
+			blob.has_header = true;
+			blob.magic = header.magic;
+			blob.length = header.length;
 		}
+		rz_vector_push(&cs->blobs, &blob);
+
+		switch (idx.type) {
+		case CSSLOT_ENTITLEMENTS:
+			parse_entitlements(bin, buf, blob_offset);
+			break;
 		case CSSLOT_CODEDIRECTORY:
-			if (isVerbose) {
-				parseCodeDirectory(bin, buf, data + idx.offset, link.datasize);
-			}
+			parse_code_directory(bin, buf, idx.type, blob_offset);
 			break;
-		case 0x1000:
-			// unknown
+		case CSSLOT_CMS_SIGNATURE: // ASN1/DER PKCS#7 signature
+			parse_cms_signature(bin, buf, blob_offset);
 			break;
-		case CSSLOT_CMS_SIGNATURE: // ASN1/DER certificate
-			if (isVerbose) {
-				struct blob_t cms = { 0 };
-				offset = data + idx.offset;
-				if (!mach0_init_blob(buf, &offset, &cms)) {
-					break;
-				}
-				ut32 length = RZ_MIN(UT16_MAX, cms.length);
-				eprintf("Magic: %x\n", cms.magic);
-				eprintf("wtf DUMP @%d!%d\n",
-					(int)(data + idx.offset + 8), (int)length);
-				eprintf("openssl pkcs7 -print_certs -text -inform der -in DUMP\n");
-				eprintf("openssl asn1parse -offset %d -length %d -inform der -in /bin/ls\n",
-					(int)(data + idx.offset + 8), (int)length);
-				eprintf("pFp@%d!%d\n",
-					(int)(data + idx.offset + 8), (int)length);
-			}
+		case CSSLOT_REQUIREMENTS:
+			parse_requirements(bin, buf, blob_offset);
 			break;
-		case CSSLOT_REQUIREMENTS: // 2
-		{
-			// requirements blob followed by the identifier string
-			const ut64 requirements = data + idx.offset + 16;
-			const ut32 max_ident_len = 256 - 28 - 1;
-			ut32 slot_size = 0;
-			offset = requirements + 8;
-			if (!rz_buf_read_ble32_offset(buf, &offset, &slot_size, MACH0_CS_BIG_ENDIAN)) {
-				break;
-			}
-			if (slot_size < 256) {
-				offset = requirements + 28;
-				char *ident = mach0_read_string_offset(buf, &offset, RZ_MIN(slot_size, max_ident_len), false);
-				if (ident) {
-					sdb_set(bin->kv, "mach0.ident", ident);
-					free(ident);
-				}
-			} else {
-				if (bin->options.verbose) {
-					eprintf("Invalid code slot size\n");
-				}
-			}
-		} break;
-		case CSSLOT_INFOSLOT: // 1;
-		case CSSLOT_RESOURCEDIR: // 3;
-		case CSSLOT_APPLICATION: // 4;
+		case CSSLOT_INFOSLOT:
+		case CSSLOT_RESOURCEDIR:
+		case CSSLOT_APPLICATION:
+		case CSSLOT_DER_ENTITLEMENTS:
 			// TODO: parse those codesign slots
-			if (bin->options.verbose) {
-				eprintf("TODO: Some codesign slots are not yet supported\n");
-			}
 			break;
 		default:
-			if (bin->options.verbose) {
-				eprintf("Unknown Code signature slot %d\n", idx.type);
+			if (idx.type >= CSSLOT_ALTERNATE_CODEDIRECTORIES &&
+				idx.type < CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX) {
+				parse_code_directory(bin, buf, idx.type, blob_offset);
+				break;
 			}
+			RZ_LOG_DEBUG("mach0: unknown code signature slot 0x%x\n", idx.type);
 			break;
 		}
 	}
@@ -1187,8 +1142,6 @@ static bool parse_signature(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off)
 static int parse_thread(struct MACH0_(obj_t) * bin, RzBuffer *buf, struct load_command *lc, ut64 off, bool is_first_thread) {
 	ut64 ptr_thread, pc = UT64_MAX, pc_offset = UT64_MAX;
 	ut32 flavor = 0, count = 0;
-	ut8 *arw_ptr = NULL;
-	int arw_sz = 0;
 	const bool be = bin->big_endian;
 
 	if (off > bin->size || off + sizeof(struct thread_command) > bin->size) {
@@ -1225,26 +1178,22 @@ static int parse_thread(struct MACH0_(obj_t) * bin, RzBuffer *buf, struct load_c
 				return false;
 			}
 			if (!mach0_init_x86_thread_state32(buf, &offset, &bin->thread_state.x86_32, be)) {
-				RZ_LOG_ERROR("read thread state x86_32\n");
+				RZ_LOG_ERROR("mach0: read thread state x86_32\n");
 				return false;
 			}
 			pc = bin->thread_state.x86_32.eip;
 			pc_offset = ptr_thread + rz_offsetof(struct x86_thread_state32, eip);
-			arw_ptr = (ut8 *)&bin->thread_state.x86_32;
-			arw_sz = sizeof(struct x86_thread_state32);
 			break;
 		case X86_THREAD_STATE64:
 			if (ptr_thread + sizeof(struct x86_thread_state64) > bin->size) {
 				return false;
 			}
 			if (!mach0_init_x86_thread_state64(buf, &offset, &bin->thread_state.x86_64, be)) {
-				RZ_LOG_ERROR("read thread state x86_64\n");
+				RZ_LOG_ERROR("mach0: read thread state x86_64\n");
 				return false;
 			}
 			pc = bin->thread_state.x86_64.rip;
 			pc_offset = ptr_thread + rz_offsetof(struct x86_thread_state64, rip);
-			arw_ptr = (ut8 *)&bin->thread_state.x86_64;
-			arw_sz = sizeof(struct x86_thread_state64);
 			break;
 		}
 		break;
@@ -1255,25 +1204,21 @@ static int parse_thread(struct MACH0_(obj_t) * bin, RzBuffer *buf, struct load_c
 				return false;
 			}
 			if (!mach0_init_ppc_thread_state32(buf, &offset, &bin->thread_state.ppc_32, be)) {
-				RZ_LOG_ERROR("read thread state ppc_32\n");
+				RZ_LOG_ERROR("mach0: read thread state ppc_32\n");
 				return false;
 			}
 			pc = bin->thread_state.ppc_32.srr0;
 			pc_offset = ptr_thread + rz_offsetof(struct ppc_thread_state32, srr0);
-			arw_ptr = (ut8 *)&bin->thread_state.ppc_32;
-			arw_sz = sizeof(struct ppc_thread_state32);
 		} else if (flavor == X86_THREAD_STATE64) {
 			if (ptr_thread + sizeof(struct ppc_thread_state64) > bin->size) {
 				return false;
 			}
 			if (!mach0_init_ppc_thread_state64(buf, &offset, &bin->thread_state.ppc_64, be)) {
-				RZ_LOG_ERROR("read thread state ppc_64\n");
+				RZ_LOG_ERROR("mach0: read thread state ppc_64\n");
 				return false;
 			}
 			pc = bin->thread_state.ppc_64.srr0;
 			pc_offset = ptr_thread + rz_offsetof(struct ppc_thread_state64, srr0);
-			arw_ptr = (ut8 *)&bin->thread_state.ppc_64;
-			arw_sz = sizeof(struct ppc_thread_state64);
 		}
 		break;
 	case CPU_TYPE_ARM:
@@ -1281,67 +1226,48 @@ static int parse_thread(struct MACH0_(obj_t) * bin, RzBuffer *buf, struct load_c
 			return false;
 		}
 		if (!mach0_init_arm_thread_state32(buf, &offset, &bin->thread_state.arm_32, be)) {
-			RZ_LOG_ERROR("read thread state arm\n");
+			RZ_LOG_ERROR("mach0: read thread state arm\n");
 			return false;
 		}
 		pc = bin->thread_state.arm_32.r15;
 		pc_offset = ptr_thread + rz_offsetof(struct arm_thread_state32, r15);
-		arw_ptr = (ut8 *)&bin->thread_state.arm_32;
-		arw_sz = sizeof(struct arm_thread_state32);
 		break;
 	case CPU_TYPE_ARM64:
 		if (ptr_thread + sizeof(struct arm_thread_state64) > bin->size) {
 			return false;
 		}
 		if (!mach0_init_arm_thread_state64(buf, &offset, &bin->thread_state.arm_64, be)) {
-			RZ_LOG_ERROR("read thread state arm64\n");
+			RZ_LOG_ERROR("mach0: read thread state arm64\n");
 			return false;
 		}
 		pc = bin->thread_state.arm_64.pc;
 		pc_offset = ptr_thread + rz_offsetof(struct arm_thread_state64, pc);
-		arw_ptr = (ut8 *)&bin->thread_state.arm_64;
-		arw_sz = sizeof(struct arm_thread_state64);
 		break;
 	case CPU_TYPE_MC680x0:
 		if (ptr_thread + sizeof(struct mc680x0_thread_state) > bin->size) {
 			return false;
 		}
 		if (!mach0_init_mc680x0_thread_state(buf, &offset, &bin->thread_state.mc680x0, be)) {
-			RZ_LOG_ERROR("read thread state mc680x064\n");
+			RZ_LOG_ERROR("mach0: read thread state mc680x064\n");
 			return false;
 		}
 		pc = bin->thread_state.mc680x0.pc;
 		pc_offset = ptr_thread + rz_offsetof(struct mc680x0_thread_state, pc);
-		arw_ptr = (ut8 *)&bin->thread_state.mc680x0;
-		arw_sz = sizeof(struct mc680x0_thread_state);
 		break;
 	case CPU_TYPE_SPARC:
 		if (ptr_thread + sizeof(struct sparc_thread_state64) > bin->size) {
 			return false;
 		}
 		if (!mach0_init_sparc_thread_state64(buf, &offset, &bin->thread_state.sparc_64, be)) {
-			RZ_LOG_ERROR("read thread state sparc64\n");
+			RZ_LOG_ERROR("mach0: read thread state sparc64\n");
 			return false;
 		}
 		pc = bin->thread_state.sparc_64.tpc;
 		pc_offset = ptr_thread + rz_offsetof(struct sparc_thread_state64, tpc);
-		arw_ptr = (ut8 *)&bin->thread_state.sparc_64;
-		arw_sz = sizeof(struct sparc_thread_state64);
 		break;
 	default:
-		RZ_LOG_ERROR("unknown thread state structure %" PFMT32u "\n", bin->hdr.cputype);
+		RZ_LOG_ERROR("mach0: unknown thread state structure %" PFMT32u "\n", bin->hdr.cputype);
 		return false;
-	}
-
-	// TODO: this shouldnt be an bprintf...
-	if (arw_ptr && arw_sz > 0) {
-		int i;
-		ut8 *p = arw_ptr;
-		bprintf("arw ");
-		for (i = 0; i < arw_sz; i++) {
-			bprintf("%02x", 0xff & p[i]);
-		}
-		bprintf("\n");
 	}
 
 	if (is_first_thread) {
@@ -1356,7 +1282,7 @@ static int parse_thread(struct MACH0_(obj_t) * bin, RzBuffer *buf, struct load_c
 
 	return true;
 wrong_read:
-	bprintf("Error: read (thread)\n");
+	RZ_LOG_ERROR("mach0: read (thread)\n");
 	return false;
 }
 
@@ -1364,35 +1290,31 @@ static int parse_function_starts(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64
 	struct linkedit_data_command fc = { 0 };
 
 	if (off > bin->size || off + sizeof(struct linkedit_data_command) > bin->size) {
-		bprintf("Likely overflow while parsing"
-			" LC_FUNCTION_STARTS command\n");
+		RZ_LOG_ERROR("mach0: likely overflow while parsing LC_FUNCTION_STARTS command\n");
 	}
 	bin->func_start = NULL;
 	ut64 offset = off;
 	if (!mach0_init_linkedit_data_command(buf, &offset, &fc, bin->big_endian)) {
-		bprintf("Failed to get data while parsing"
-			" LC_FUNCTION_STARTS command\n");
+		RZ_LOG_ERROR("mach0: failed to get data while parsing LC_FUNCTION_STARTS command\n");
 		return false;
 	}
 
 	if ((int)fc.datasize > 0) {
 		ut8 *data = calloc(1, fc.datasize + 1);
 		if (!data) {
-			bprintf("Failed to allocate buffer\n");
+			RZ_LOG_ERROR("mach0: failed to allocate buffer\n");
 			return false;
 		}
 		bin->func_size = fc.datasize;
 		if (fc.dataoff > bin->size || fc.dataoff + fc.datasize > bin->size) {
 			free(data);
-			bprintf("Likely overflow while parsing "
-				"LC_FUNCTION_STARTS command\n");
+			RZ_LOG_ERROR("mach0: likely overflow while parsing LC_FUNCTION_STARTS command\n");
 			return false;
 		}
 		offset = fc.dataoff;
 		if (!rz_buf_read_offset(buf, &offset, data, fc.datasize)) {
 			free(data);
-			bprintf("Failed to get data while parsing"
-				" LC_FUNCTION_STARTS\n");
+			RZ_LOG_ERROR("mach0: failed to get data while parsing LC_FUNCTION_STARTS\n");
 			return false;
 		}
 		data[fc.datasize] = 0; // null-terminated buffer
@@ -1420,7 +1342,7 @@ static int parse_dylib(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
 	bin->libs = relibs;
 	ut64 offset = off;
 	if (!mach0_init_dylib_command(buf, &offset, &dl, bin->big_endian)) {
-		bprintf("Error: read (dylib)\n");
+		RZ_LOG_ERROR("mach0: read (dylib)\n");
 		return false;
 	}
 
@@ -1432,7 +1354,7 @@ static int parse_dylib(struct MACH0_(obj_t) * bin, RzBuffer *buf, ut64 off) {
 	memset(bin->libs[lib], 0, RZ_BIN_MACH0_STRING_LENGTH);
 	offset = off + dl.dylib.name;
 	if (!rz_buf_read_offset(buf, &offset, (ut8 *)bin->libs[lib], RZ_BIN_MACH0_STRING_LENGTH)) {
-		bprintf("Error: read (dylib str)");
+		RZ_LOG_ERROR("mach0: read (dylib str)\n");
 		return false;
 	}
 	bin->libs[lib][RZ_BIN_MACH0_STRING_LENGTH - 1] = 0;
@@ -1863,13 +1785,13 @@ static bool parse_load_commands(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	ut64 off = sizeof(struct MACH0_(mach_header)) + bin->options.header_at;
 	for (ut64 i = 0; i < bin->hdr.ncmds; i++) {
 		if (off > bin->size || off + sizeof(struct load_command) > bin->size) {
-			bprintf("mach0: out of bounds command\n");
+			RZ_LOG_ERROR("mach0: out of bounds command\n");
 			return false;
 		}
 		struct load_command hdr = { 0 };
 		ut64 offset = off;
 		if (!mach0_init_load_command(buf, &offset, &hdr, bin->big_endian)) {
-			bprintf("Error: read (lc) at 0x%08" PFMT64x "\n", off);
+			RZ_LOG_ERROR("mach0: read (lc) at 0x%08" PFMT64x "\n", off);
 			return false;
 		}
 
@@ -1886,29 +1808,13 @@ static bool parse_load_commands(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 			return false;
 		}
 		if (!lc.is_valid) {
-			bprintf("Warning: mach0_header %" PFMT64u " = cmdsize<1. (0x%" PFMT64x " vs 0x%" PFMT64x ")\n", i,
+			RZ_LOG_WARN("mach0: load command %" PFMT64u " has cmdsize < 1 (0x%" PFMT64x " vs 0x%" PFMT64x ")\n", i,
 				(ut64)(off + lc.cmdsize), (ut64)(bin->size));
 			break;
 		}
 		off += hdr.cmdsize;
 	}
 	return true;
-}
-
-static void print_data_in_code(struct MACH0_(obj_t) * bin, RzBuffer *buf, const struct mach0_load_command_t *lc) {
-	ut32 dataoff = lc->linkedit.dataoff;
-	ut32 datasize = lc->linkedit.datasize;
-	eprintf("data-in-code at 0x%x size %d\n", dataoff, datasize);
-	ut64 offset = dataoff;
-	// TODO table of non-instructions regions in __text
-	for (ut32 j = 0; j < datasize; j += sizeof(struct data_in_code_entry)) {
-		struct data_in_code_entry dice = { 0 };
-		if (!mach0_init_data_in_code_entry(buf, &offset, &dice, bin->big_endian)) {
-			break;
-		}
-		ut64 va = MACH0_(paddr_to_vaddr)(bin, dice.offset);
-		eprintf("Cd 4 %d @ 0x%" PFMT64x "\n", dice.length / 4, va);
-	}
 }
 
 static int init_items(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
@@ -1919,7 +1825,7 @@ static int init_items(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 	bin->platform = UT32_MAX;
 	bin->is_encrypted = 0;
 	if (bin->hdr.sizeofcmds > bin->size) {
-		bprintf("Warning: hdr.sizeofcmds is bigger than the file\n");
+		RZ_LOG_WARN("mach0: hdr.sizeofcmds is bigger than the file\n");
 	}
 
 	const bool all_parsed = parse_load_commands(bin, buf);
@@ -2158,21 +2064,8 @@ static int init_items(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 			break;
 		}
 		switch (lc->cmd) {
-		case LC_DATA_IN_CODE:
-			if (bin->options.verbose && lc->has_data) {
-				print_data_in_code(bin, buf, lc);
-			}
-			break;
-		case LC_DYLD_EXPORTS_TRIE:
-			if (bin->options.verbose && lc->has_data) {
-				eprintf("exports trie at 0x%x size %d\n", lc->linkedit.dataoff, lc->linkedit.datasize);
-			}
-			break;
 		case LC_DYLD_CHAINED_FIXUPS:
 			if (lc->has_data) {
-				if (bin->options.verbose) {
-					eprintf("chained fixups at 0x%x size %d\n", lc->linkedit.dataoff, lc->linkedit.datasize);
-				}
 				has_chained_fixups = MACH0_(parse_chained_fixups)(bin, buf, lc->linkedit.dataoff, lc->linkedit.datasize);
 			}
 			break;
@@ -2289,7 +2182,7 @@ static void parse_exports(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 				}
 				if (!name) {
 					// stop collecting the exports, but keep counting them.
-					RZ_LOG_ERROR("malformed export trie\n");
+					RZ_LOG_ERROR("mach0: malformed export trie\n");
 					collect = false;
 				} else if (hasResolver) {
 					char *stub_name = rz_str_newf("stub.%s", name);
@@ -2328,7 +2221,7 @@ static void parse_exports(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 		next->label = (char *)p;
 		p += strlen(next->label) + 1;
 		if (p >= end) {
-			RZ_LOG_ERROR("malformed export trie\n");
+			RZ_LOG_ERROR("mach0: malformed export trie\n");
 			RZ_FREE(next);
 			goto beach;
 		}
@@ -2338,7 +2231,7 @@ static void parse_exports(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 			goto beach;
 		}
 		if (tr >= size) {
-			RZ_LOG_ERROR("malformed export trie\n");
+			RZ_LOG_ERROR("mach0: malformed export trie\n");
 			RZ_FREE(next);
 			goto beach;
 		}
@@ -2349,7 +2242,7 @@ static void parse_exports(struct MACH0_(obj_t) * bin, RzBuffer *buf) {
 			TrieState *s;
 			rz_list_foreach (states, it, s) {
 				if (s->node == next->node) {
-					RZ_LOG_ERROR("malformed export trie\n");
+					RZ_LOG_ERROR("mach0: malformed export trie\n");
 					RZ_FREE(next);
 					goto beach;
 				}
@@ -2413,7 +2306,7 @@ static bool init(struct MACH0_(obj_t) * mo, RzBuffer *buf) {
 		return false;
 	}
 	if (!init_items(mo, buf)) {
-		Eprintf("Warning: Cannot initialize items\n");
+		RZ_LOG_ERROR("mach0: cannot initialize items\n");
 	}
 	mo->baddr = MACH0_(get_baddr)(mo);
 	parse_exports(mo, buf);
@@ -2476,17 +2369,17 @@ void *MACH0_(mach0_free)(struct MACH0_(obj_t) * mo) {
 	rz_skiplist_free(mo->relocs);
 	rz_hash_free(mo->hash);
 	rz_vector_fini(&mo->patches);
+	code_signature_fini(&mo->code_signature);
 	rz_pvector_free(mo->sections_cache);
 	sdb_free(mo->kv);
 	free(mo);
 	return NULL;
 }
 
-void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options, bool verbose) {
+void MACH0_(opts_set_default)(struct MACH0_(opts_t) * options) {
 	rz_return_if_fail(options);
 	options->header_at = 0;
 	options->symbols_off = 0;
-	options->verbose = verbose;
 	options->patch_relocs = true;
 }
 
@@ -2510,6 +2403,7 @@ struct MACH0_(obj_t) * MACH0_(new_buf)(RzBuffer *buf, struct MACH0_(opts_t) * op
 		rz_vector_init(&bin->exports, sizeof(struct mach0_export_t), export_fini, NULL);
 		rz_vector_init(&bin->chained_fixups.fixups, sizeof(struct mach0_chained_fixup_t), NULL, NULL);
 		rz_vector_init(&bin->patches, sizeof(struct mach0_patch_t), NULL, NULL);
+		code_signature_init(&bin->code_signature);
 		if (options) {
 			bin->options = *options;
 		}
@@ -2871,11 +2765,11 @@ static bool parse_import_stub(struct MACH0_(obj_t) * bin, struct symbol_t *symbo
 			ut64 sect_size = bin->sects[i].size;
 			ut32 sect_fragment = bin->sects[i].reserved2;
 			if (bin->sects[i].offset > bin->size) {
-				bprintf("mach0: section offset starts way beyond the end of the file\n");
+				RZ_LOG_ERROR("mach0: section offset starts way beyond the end of the file\n");
 				continue;
 			}
 			if (sect_size > bin->size) {
-				bprintf("mach0: Invalid symbol table size\n");
+				RZ_LOG_ERROR("mach0: invalid symbol table size\n");
 				sect_size = bin->size - bin->sects[i].offset;
 			}
 			nsyms = (int)(sect_size / sect_fragment);
@@ -2896,7 +2790,7 @@ static bool parse_import_stub(struct MACH0_(obj_t) * bin, struct symbol_t *symbo
 				symbol->type = RZ_BIN_MACH0_SYMBOL_TYPE_LOCAL;
 				int delta = j * bin->sects[i].reserved2;
 				if (delta < 0) {
-					bprintf("mach0: corrupted reserved2 value leads to int overflow.\n");
+					RZ_LOG_ERROR("mach0: corrupted reserved2 value leads to int overflow.\n");
 					continue;
 				}
 				symbol->offset = bin->sects[i].offset + delta;
@@ -3081,7 +2975,7 @@ const struct symbol_t *MACH0_(get_symbols)(struct MACH0_(obj_t) * bin) {
 		to = RZ_MIN((ut32)bin->nsymtab, bin->dysymtab.iundefsym + bin->dysymtab.nundefsym);
 		for (i = bin->dysymtab.iundefsym; i < to; i++) {
 			if (j > symbols_count) {
-				bprintf("mach0-get-symbols: error\n");
+				RZ_LOG_ERROR("mach0: failed to get symbols\n");
 				break;
 			}
 			if (parse_import_stub(bin, &symbols[j], i)) {
@@ -3171,7 +3065,7 @@ static void imports_foreach_undefsym(struct MACH0_(obj_t) * bin, mach0_import_fo
 	for (int i = 0; i < bin->dysymtab.nundefsym; i++) {
 		int idx = bin->dysymtab.iundefsym + i;
 		if (idx < 0 || idx >= bin->nsymtab) {
-			bprintf("WARNING: Imports index out of bounds. Ignoring relocs\n");
+			RZ_LOG_WARN("mach0: imports index out of bounds. Ignoring relocs\n");
 			return;
 		}
 		int stridx = bin->symtab[idx].n_strx;
@@ -3220,7 +3114,7 @@ size_t MACH0_(imports_count)(struct MACH0_(obj_t) * bin) {
 		return MACH0_(chained_imports_count)(bin);
 	} else {
 		if (bin->dysymtab.nundefsym > bin->nsymtab) {
-			RZ_LOG_ERROR("Invalid nundefsym value in LC_DYSYMTAB\n");
+			RZ_LOG_ERROR("mach0: invalid nundefsym value in LC_DYSYMTAB\n");
 			return 0;
 		}
 		return bin->dysymtab.nundefsym;
@@ -3378,7 +3272,7 @@ static bool mach0_find_entitlement(const struct MACH0_(obj_t) * bin, const char 
 		return true;
 	}
 
-	RZ_LOG_ERROR("expected a boolean but was: %s", booltag);
+	RZ_LOG_ERROR("mach0: expected a boolean but was: %s\n", booltag);
 	return false;
 }
 
@@ -3702,6 +3596,139 @@ static bool mach_structure_add_load_command(RzStructuredData *lc_info, const str
 	return true;
 }
 
+static const char *code_signature_slot_to_string(ut32 slot) {
+	switch (slot) {
+	case CSSLOT_CODEDIRECTORY: return "CodeDirectory";
+	case CSSLOT_INFOSLOT: return "InfoSlot";
+	case CSSLOT_REQUIREMENTS: return "Requirements";
+	case CSSLOT_RESOURCEDIR: return "ResourceDir";
+	case CSSLOT_APPLICATION: return "Application";
+	case CSSLOT_ENTITLEMENTS: return "Entitlements";
+	case CSSLOT_DER_ENTITLEMENTS: return "DerEntitlements";
+	case CSSLOT_CMS_SIGNATURE: return "CmsSignature";
+	default:
+		if (slot >= CSSLOT_ALTERNATE_CODEDIRECTORIES &&
+			slot < CSSLOT_ALTERNATE_CODEDIRECTORIES + CSSLOT_ALTERNATE_CODEDIRECTORY_MAX) {
+			return "AlternateCodeDirectory";
+		}
+		return NULL;
+	}
+}
+
+static bool mach_structure_add_code_directory(RzStructuredData *dirs, const struct mach0_code_directory_t *dir) {
+	RzStructuredData *d = rz_structured_data_array_add_map(dirs);
+	if (!d) {
+		return false;
+	}
+	const CSCodeDirectory *cd = &dir->cd;
+	rz_structured_data_map_add_unsigned(d, "Slot", dir->slot, true);
+	rz_structured_data_map_add_unsigned(d, "Offset", dir->offset, true);
+	rz_structured_data_map_add_unsigned(d, "Magic", cd->magic, true);
+	rz_structured_data_map_add_unsigned(d, "Length", cd->length, false);
+	rz_structured_data_map_add_unsigned(d, "Version", cd->version, true);
+	rz_structured_data_map_add_unsigned(d, "Flags", cd->flags, true);
+	rz_structured_data_map_add_unsigned(d, "HashOffset", cd->hashOffset, true);
+	rz_structured_data_map_add_unsigned(d, "IdentOffset", cd->identOffset, true);
+	rz_structured_data_map_add_unsigned(d, "nSpecialSlots", cd->nSpecialSlots, false);
+	rz_structured_data_map_add_unsigned(d, "nCodeSlots", cd->nCodeSlots, false);
+	rz_structured_data_map_add_unsigned(d, "CodeLimit", cd->codeLimit, true);
+	rz_structured_data_map_add_unsigned(d, "HashSize", cd->hashSize, false);
+	rz_structured_data_map_add_unsigned(d, "HashType", cd->hashType, false);
+	rz_structured_data_map_add_unsigned(d, "Platform", cd->platform, false);
+	rz_structured_data_map_add_unsigned(d, "PageSize", cd->pageSize ? 1ULL << RZ_MIN(cd->pageSize, 63) : 0, true);
+	if (cd->version >= 0x20100) {
+		rz_structured_data_map_add_unsigned(d, "ScatterOffset", cd->scatterOffset, true);
+	}
+	if (cd->version >= 0x20200) {
+		rz_structured_data_map_add_unsigned(d, "TeamIdOffset", cd->teamIDOffset, true);
+	}
+	if (dir->identity) {
+		rz_structured_data_map_add_string(d, "Identity", dir->identity);
+	}
+	if (dir->team_id) {
+		rz_structured_data_map_add_string(d, "TeamId", dir->team_id);
+	}
+	if (dir->hash_algo) {
+		rz_structured_data_map_add_string(d, "HashAlgorithm", dir->hash_algo);
+	}
+	if (dir->cdhash && dir->cdhash_size) {
+		char *hex = rz_hex_bin2strdup(dir->cdhash, dir->cdhash_size);
+		if (hex) {
+			rz_structured_data_map_add_string(d, "CDHash", hex);
+			free(hex);
+		}
+	}
+	return true;
+}
+
+/**
+ * \brief Adds the parsed code signature (LC_CODE_SIGNATURE) to \p mach0
+ */
+static bool mach_structure_add_code_signature(RzStructuredData *mach0, const struct MACH0_(obj_t) * bin) {
+	const struct mach0_code_signature_t *cs = &bin->code_signature;
+	if (!cs->present) {
+		return true;
+	}
+	RzStructuredData *sig = rz_structured_data_map_add_map(mach0, "CodeSignature");
+	if (!sig) {
+		return false;
+	}
+	rz_structured_data_map_add_unsigned(sig, "Offset", cs->offset, true);
+	rz_structured_data_map_add_unsigned(sig, "Size", cs->size, false);
+	rz_structured_data_map_add_unsigned(sig, "Magic", cs->magic, true);
+	rz_structured_data_map_add_unsigned(sig, "Length", cs->length, false);
+	rz_structured_data_map_add_unsigned(sig, "Count", cs->count, false);
+
+	RzStructuredData *blobs = rz_structured_data_map_add_array(sig, "Blobs");
+	if (!blobs) {
+		return false;
+	}
+	const struct mach0_code_signature_blob_t *blob;
+	rz_vector_foreach (&cs->blobs, blob) {
+		RzStructuredData *b = rz_structured_data_array_add_map(blobs);
+		if (!b) {
+			return false;
+		}
+		const char *type = code_signature_slot_to_string(blob->type);
+		if (type) {
+			rz_structured_data_map_add_string(b, "Type", type);
+		} else {
+			rz_structured_data_map_add_unsigned(b, "Type", blob->type, true);
+		}
+		rz_structured_data_map_add_unsigned(b, "Offset", blob->offset, true);
+		if (blob->has_header) {
+			rz_structured_data_map_add_unsigned(b, "Magic", blob->magic, true);
+			rz_structured_data_map_add_unsigned(b, "Length", blob->length, false);
+		}
+	}
+
+	if (!rz_vector_empty(&cs->code_directories)) {
+		RzStructuredData *dirs = rz_structured_data_map_add_array(sig, "CodeDirectories");
+		if (!dirs) {
+			return false;
+		}
+		const struct mach0_code_directory_t *dir;
+		rz_vector_foreach (&cs->code_directories, dir) {
+			if (!mach_structure_add_code_directory(dirs, dir)) {
+				return false;
+			}
+		}
+	}
+	if (cs->requirements_ident) {
+		rz_structured_data_map_add_string(sig, "RequirementsIdentifier", cs->requirements_ident);
+	}
+	if (bin->signature) {
+		rz_structured_data_map_add_string(sig, "Entitlements", (const char *)bin->signature);
+	}
+	if (cs->cms) {
+		RzStructuredData *cms = rz_pkcs7_cms_to_structure(cs->cms);
+		if (cms && !rz_structured_data_map_add(sig, "CMS", cms)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 RzStructuredData *MACH0_(mach_structure)(const struct MACH0_(obj_t) * bin) {
 	rz_return_val_if_fail(bin, NULL);
 	const struct MACH0_(mach_header) *mh = &bin->hdr;
@@ -3762,7 +3789,7 @@ RzStructuredData *MACH0_(mach_structure)(const struct MACH0_(obj_t) * bin) {
 		rz_structured_data_map_add_unsigned(lc_info, "CmdSize", lc->cmdsize, false);
 
 		if (lc->cmdsize < 1) {
-			RZ_LOG_ERROR("Invalid size for a load command\n");
+			RZ_LOG_ERROR("mach0: invalid size for a load command\n");
 			break;
 		}
 		if (lc->has_data && !mach_structure_add_load_command(lc_info, lc)) {
@@ -3770,6 +3797,9 @@ RzStructuredData *MACH0_(mach_structure)(const struct MACH0_(obj_t) * bin) {
 		}
 	}
 
+	if (!mach_structure_add_code_signature(mach0, bin)) {
+		goto fail;
+	}
 	return info;
 
 fail:
@@ -3803,7 +3833,7 @@ RzPVector /*<RzBinField *>*/ *MACH0_(mach_fields)(const struct MACH0_(obj_t) * b
 			break;
 		}
 		if (lc->cmdsize < 1) {
-			eprintf("Invalid size for a load command\n");
+			RZ_LOG_ERROR("mach0: invalid size for a load command\n");
 			break;
 		}
 		if (!(lc->cmdsize & 0xFFFFFF)) {
